@@ -6,14 +6,14 @@
   "scripts": {
     "dev": "vite",
     "clean": "rm -rf dist android/app/src/main/assets/public android/app/build",
-    "build": "rm -rf dist && vite build",
-    "build:go": "npm run build && cd go-server && bash build_single_binary.sh",
-    "build:single": "npm run build && cd go-server && bash build_single_binary.sh",
+    "build": "rm -rf dist && vite build && bash scripts/build_go_cloud.sh",
+    "build:go": "bash scripts/build_go_cloud.sh",
+    "build:single": "bash scripts/build_go_cloud.sh",
     "test:go": "cd go-server && go test ./...",
     "cap:clean": "rm -rf dist android/app/src/main/assets/public",
     "cap:sync": "rm -rf android/app/src/main/assets/public && cap sync android",
     "cap:build": "npm run clean && vite build && cap sync android",
-    "start": "cd go-server && go run .",
+    "start": "export PORT=${PORT:-8080} && if [ -x go-server/mingju-single-app ]; then ./go-server/mingju-single-app; else bash scripts/build_go_cloud.sh && ./go-server/mingju-single-app; fi",
     "preview": "vite preview",
     "generate:shortcuts": "node scripts/generate_shortcuts.js",
     "lint": "tsc --noEmit"

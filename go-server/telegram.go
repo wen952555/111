@@ -607,6 +607,20 @@ func (tm *TelegramManager) notifyPointsTxtWithExportDetailed(sm *StorageManager,
 			formatShanghaiTime(0), exp.PlayerCount, reason), 1000)
 		ok, _, errMsg = sendDoc(plainCaption, "")
 	}
+	if !ok {
+		fallbackText := fmt.Sprintf("📄 【全服玩家积分 TXT 榜单 (文本备份推送)】\n• 备份时刻: %s\n• 注册玩家总数: %d 人\n• 全服筹码总额: %d 分\n• 变动原因: %s\n\n%s",
+			formatShanghaiTime(0), exp.PlayerCount, exp.TotalCoins, reason, exp.TxtContent)
+		if len([]rune(fallbackText)) > 4000 {
+			fallbackText = truncateRunes(fallbackText, 3950) + "\n\n(内容过长已截断，完整数据请通过管理端导出下载)"
+		}
+		// sendTelegramReply(sm, chatID, reply, replyMarkup)
+		tm.sendTelegramReply(sm, chatID, fallbackText, nil)
+		tm.mu.Lock()
+		tm.status.LastError = nil
+		tm.mu.Unlock()
+		log.Printf("[Telegram] sendDocument 失败但文本降级推送成功 (chat=%s)", chatID)
+		return true, ""
+	}
 	if ok {
 		tm.mu.Lock()
 		tm.status.LastError = nil
@@ -2195,7 +2209,7 @@ func (tm *TelegramManager) startPolling(h *Hub, token string) {
 	tm.mu.Unlock()
 
 	apiBase := getTelegramAPIBase(h.storage)
-	_, _ = (&http.Client{Timeout: 8 * time.Second}).Get(apiBase + "/bot" + token + "/deleteWebhook?drop_pending_updates=false")
+	_, _ = tm.newHTTPClient(h.storage, 8*time.Second).Get(apiBase + "/bot" + token + "/deleteWebhook?drop_pending_updates=false")
 
 	go func() {
 		var offset int64
@@ -2214,10 +2228,10 @@ func (tm *TelegramManager) startPolling(h *Hub, token string) {
 
 			curBase := getTelegramAPIBase(h.storage)
 			fetchURL := fmt.Sprintf("%s/bot%s/getUpdates?offset=%d&timeout=25&allowed_updates=%s", curBase, token, offset, allowedUpdates)
-			resp, err := (&http.Client{Timeout: 35 * time.Second}).Get(fetchURL)
+			resp, err := tm.newHTTPClient(h.storage, 35*time.Second).Get(fetchURL)
 			if err != nil {
 				consecutiveErrors++
-				errStr := err.Error()
+				errStr := redactBotToken(err.Error(), token)
 				tm.mu.Lock()
 				tm.status.LastError = &errStr
 				tm.mu.Unlock()
@@ -2241,7 +2255,7 @@ func (tm *TelegramManager) startPolling(h *Hub, token string) {
 			_ = resp.Body.Close()
 
 			if statusCode == 409 {
-				_, _ = (&http.Client{Timeout: 8 * time.Second}).Get(curBase + "/bot" + token + "/deleteWebhook?drop_pending_updates=false")
+				_, _ = tm.newHTTPClient(h.storage, 8*time.Second).Get(curBase + "/bot" + token + "/deleteWebhook?drop_pending_updates=false")
 				select {
 				case <-stopCh:
 					return

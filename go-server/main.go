@@ -16,7 +16,7 @@ import (
 //go:embed all:dist
 var embeddedDistFS embed.FS
 
-const defaultPort = "3000"
+const defaultPort = "8080"
 
 func cleanupCorruptLocalAPKs() {
 	candidates := []string{
@@ -41,7 +41,10 @@ func cleanupCorruptLocalAPKs() {
 
 func main() {
 	sm := newStorageManager()
-	port := sm.getEnv("PORT")
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = sm.getEnv("PORT")
+	}
 	if port == "" {
 		port = defaultPort
 	}

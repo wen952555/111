@@ -222,3 +222,95 @@ func TestVoiceCORSAndSceneSwitchAutoHost(t *testing.T) {
 	}
 }
 
+func TestTelegramTxtExportAndSendDocument(t *testing.T) {
+	tmp := withTempWorkspace(t)
+	if err := os.MkdirAll("data", 0755); err != nil {
+		t.Fatalf("mkdir data: %v", err)
+	}
+
+	mockTG := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/sendDocument") {
+			if err := r.ParseMultipartForm(1 << 20); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"ok":false,"description":"bad multipart"}`))
+				return
+			}
+			chat := r.FormValue("chat_id")
+			if chat == "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"ok":false,"description":"missing chat_id"}`))
+				return
+			}
+			file, _, err := r.FormFile("document")
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"ok":false,"description":"missing document"}`))
+				return
+			}
+			defer file.Close()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":123}}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer mockTG.Close()
+
+	if err := os.WriteFile(".env", []byte(fmt.Sprintf("TELEGRAM_BOT_TOKEN=\"123456:ABC-DEF1234abcd\"\nTELEGRAM_API_BASE=\"%s\"\n", mockTG.URL)), 0600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+
+	sm := newStorageManager()
+	tm := newTelegramManager()
+
+	db := defaultDatabase()
+	db.Profiles["u-1"] = &UserProfile{
+		ID:    "u-1",
+		Name:  "测试棋手",
+		Phone: "13812345678",
+		Coins: 8888,
+		Level: 3,
+	}
+
+	exp := exportPlayersPointsTxt(db)
+	if !strings.HasPrefix(exp.TxtContent, "\uFEFF") {
+		t.Fatalf("expected UTF-8 BOM prefix in TXT export")
+	}
+
+	ok := tm.notifyPointsTxtWithExport(sm, "单元测试导出TXT", exp, "99988877", 5*time.Second)
+	if !ok {
+		t.Fatalf("expected notifyPointsTxtWithExport to succeed against mock telegram server")
+	}
+}
+
+func TestStorageEnvReloadCleanCache(t *testing.T) {
+	withTempWorkspace(t)
+	if err := os.WriteFile(".env", []byte("TELEGRAM_API_BASE=\"https://first.example.com\"\n"), 0600); err != nil {
+		t.Fatalf("write env 1: %v", err)
+	}
+	sm := newStorageManager()
+	if got := getTelegramAPIBase(sm); got != "https://first.example.com" {
+		t.Fatalf("expected first.example.com, got %q", got)
+	}
+
+	// Overwrite .env without TELEGRAM_API_BASE to verify envMap is fully replaced rather than stale-merged
+	if err := os.WriteFile(".env", []byte("PORT=3000\n"), 0600); err != nil {
+		t.Fatalf("write env 2: %v", err)
+	}
+	sm.loadEnvFile()
+	if got := getTelegramAPIBase(sm); got != "https://api.telegram.org" {
+		t.Fatalf("expected default https://api.telegram.org after removal from .env, got %q", got)
+	}
+}
+
+func TestBookingShanghaiTimezone(t *testing.T) {
+	// Verify 06:00 cycle cutoff calculation uses Asia/Shanghai regardless of host timezone
+	utcMorning := time.Date(2026, 11, 27, 2, 0, 0, 0, time.UTC) // 10:00 AM Beijing time
+	cycleKey, cutoffMs, dateStr := getLatest0600CycleCutoff(utcMorning)
+	if dateStr != "2026-11-27" || !strings.HasSuffix(cycleKey, "_0600") {
+		t.Fatalf("expected 2026-11-27_0600, got key=%q date=%q", cycleKey, dateStr)
+	}
+	_ = cutoffMs
+}
+
