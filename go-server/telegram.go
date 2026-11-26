@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -51,15 +52,20 @@ type telegramBotStatus struct {
 }
 
 type TelegramManager struct {
-	mu               sync.Mutex
-	lastAdminChatID  string
-	pendingStates    map[string]adminPendingState
-	processedUpdates []int64
-	processedSet     map[int64]bool
-	backupTimer      *time.Timer
-	backupReasons    []string
-	pollingCancel    chan struct{}
-	status           telegramBotStatus
+	mu                 sync.Mutex
+	lastAdminChatID    string
+	pendingStates      map[string]adminPendingState
+	processedUpdates   []int64
+	processedSet       map[int64]bool
+	backupTimer        *time.Timer
+	backupReasons      []string
+	backupTargetChatID string
+	pollingCancel      chan struct{}
+	status             telegramBotStatus
+}
+
+func (tm *TelegramManager) newHTTPClient(sm *StorageManager, timeout time.Duration) *http.Client {
+	return newResilientHTTPClient(sm, timeout, true)
 }
 
 func newTelegramManager() *TelegramManager {
@@ -502,23 +508,26 @@ func exportPlayersPointsTxt(db *DatabaseSchema) exportedPointsTxt {
 	}
 }
 
-func (tm *TelegramManager) notifyPointsTxtWithExport(sm *StorageManager, reason string, exp exportedPointsTxt, targetChatID string, timeout time.Duration) bool {
+func (tm *TelegramManager) notifyPointsTxtWithExportDetailed(sm *StorageManager, reason string, exp exportedPointsTxt, targetChatID string, timeout time.Duration) (bool, string) {
 	botToken := getTelegramBotToken(sm)
 	chatID := strings.TrimSpace(targetChatID)
 	if chatID == "" {
 		chatID = tm.getStoredAdminChatID(sm)
 	}
-	if botToken == "" || chatID == "" {
-		return false
+	if botToken == "" {
+		return false, "未配置 TELEGRAM_BOT_TOKEN"
+	}
+	if chatID == "" {
+		return false, "未获取到管理员 Chat ID（请先在 Telegram Bot 发送 /start 或任意消息激活绑定）"
 	}
 	if timeout <= 0 {
-		timeout = 15 * time.Second
+		timeout = 20 * time.Second
 	}
 
 	apiBase := getTelegramAPIBase(sm)
 	captionHTML := truncateRunes(fmt.Sprintf("%s\n\n📌 <b>数据变动来源</b>: %s", exp.SummaryTextHTML, escapeHTMLText(reason)), 1000)
 
-	sendDoc := func(caption, parseMode string) bool {
+	sendDoc := func(caption, parseMode string) (bool, bool, string) {
 		var bodyBuf bytes.Buffer
 		mw := multipart.NewWriter(&bodyBuf)
 		_ = mw.WriteField("chat_id", chatID)
@@ -531,37 +540,90 @@ func (tm *TelegramManager) notifyPointsTxtWithExport(sm *StorageManager, reason 
 		hdr.Set("Content-Type", "text/plain; charset=utf-8")
 		part, err := mw.CreatePart(hdr)
 		if err != nil {
-			return false
+			return false, false, err.Error()
 		}
-		_, _ = part.Write([]byte(exp.TxtContent))
-		_ = mw.Close()
+		if _, err := part.Write([]byte(exp.TxtContent)); err != nil {
+			return false, false, err.Error()
+		}
+		if err := mw.Close(); err != nil {
+			return false, false, err.Error()
+		}
 
-		req, err := http.NewRequest(http.MethodPost, apiBase+"/bot"+botToken+"/sendDocument", &bodyBuf)
+		bodyBytes := bodyBuf.Bytes()
+		req, err := http.NewRequest(http.MethodPost, apiBase+"/bot"+botToken+"/sendDocument", bytes.NewReader(bodyBytes))
 		if err != nil {
-			return false
+			return false, false, redactBotToken(err.Error(), botToken)
+		}
+		req.ContentLength = int64(len(bodyBytes))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(bodyBytes)), nil
 		}
 		req.Header.Set("Content-Type", mw.FormDataContentType())
-		client := &http.Client{Timeout: timeout}
+		req.Header.Set("User-Agent", "TelegramBot-Go/1.0")
+
+		client := tm.newHTTPClient(sm, timeout)
 		resp, err := client.Do(req)
 		if err != nil {
-			return false
+			return false, false, redactBotToken(err.Error(), botToken)
 		}
-		defer resp.Body.Close()
-		var out map[string]interface{}
-		if json.NewDecoder(resp.Body).Decode(&out) == nil {
-			if ok, _ := out["ok"].(bool); ok {
-				return true
+		rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+
+		var out struct {
+			OK          bool   `json:"ok"`
+			ErrorCode   int    `json:"error_code"`
+			Description string `json:"description"`
+		}
+		decErr := json.Unmarshal(rawBody, &out)
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 && decErr == nil && out.OK {
+			return true, false, ""
+		}
+
+		desc := strings.TrimSpace(out.Description)
+		if desc == "" && decErr != nil {
+			snippet := strings.TrimSpace(string(rawBody))
+			if len([]rune(snippet)) > 120 {
+				snippet = truncateRunes(snippet, 120)
+			}
+			if snippet != "" {
+				desc = "非 JSON 响应: " + snippet
+			} else {
+				desc = decErr.Error()
 			}
 		}
-		return false
+		if desc == "" {
+			desc = http.StatusText(resp.StatusCode)
+		}
+		errMsg := redactBotToken(fmt.Sprintf("HTTP %d: %s", resp.StatusCode, desc), botToken)
+		lowDesc := strings.ToLower(desc)
+		canRetryPlain := parseMode != "" && (resp.StatusCode == http.StatusBadRequest ||
+			strings.Contains(lowDesc, "parse") || strings.Contains(lowDesc, "entity") || strings.Contains(lowDesc, "caption"))
+		return false, canRetryPlain, errMsg
 	}
 
-	if sendDoc(captionHTML, "HTML") {
-		return true
+	ok, canRetryPlain, errMsg := sendDoc(captionHTML, "HTML")
+	if !ok && canRetryPlain {
+		plainCaption := truncateRunes(fmt.Sprintf("📄 【全服玩家积分 TXT 备份】\n备份时间: %s\n玩家总数: %d\n变动原因: %s",
+			formatShanghaiTime(0), exp.PlayerCount, reason), 1000)
+		ok, _, errMsg = sendDoc(plainCaption, "")
 	}
-	plainCaption := truncateRunes(fmt.Sprintf("📄 【全服玩家积分 TXT 备份】\n备份时间: %s\n玩家总数: %d\n变动原因: %s",
-		formatShanghaiTime(0), exp.PlayerCount, reason), 1000)
-	return sendDoc(plainCaption, "")
+	if ok {
+		tm.mu.Lock()
+		tm.status.LastError = nil
+		tm.mu.Unlock()
+		return true, ""
+	}
+	tm.mu.Lock()
+	errCopy := errMsg
+	tm.status.LastError = &errCopy
+	tm.mu.Unlock()
+	log.Printf("[Telegram] sendDocument 失败 (api=%s, chat=%s): %s", apiBase, chatID, errMsg)
+	return false, errMsg
+}
+
+func (tm *TelegramManager) notifyPointsTxtWithExport(sm *StorageManager, reason string, exp exportedPointsTxt, targetChatID string, timeout time.Duration) bool {
+	ok, _ := tm.notifyPointsTxtWithExportDetailed(sm, reason, exp, targetChatID, timeout)
+	return ok
 }
 
 func (tm *TelegramManager) notifyPointsTxtToTelegram(sm *StorageManager, reason string, db *DatabaseSchema, targetChatID string) bool {
@@ -575,12 +637,15 @@ func (tm *TelegramManager) notifyPointsTxtToTelegram(sm *StorageManager, reason 
 	} else {
 		exp = exportPlayersPointsTxt(db)
 	}
-	return tm.notifyPointsTxtWithExport(sm, reason, exp, targetChatID, 15*time.Second)
+	return tm.notifyPointsTxtWithExport(sm, reason, exp, targetChatID, 25*time.Second)
 }
 
 func (tm *TelegramManager) triggerDebouncedTxtBackup(sm *StorageManager, reason string, targetChatID string) {
 	tm.mu.Lock()
 	tm.backupReasons = append(tm.backupReasons, reason)
+	if cid := strings.TrimSpace(targetChatID); cid != "" {
+		tm.backupTargetChatID = cid
+	}
 	if tm.backupTimer != nil {
 		tm.backupTimer.Stop()
 	}
@@ -594,7 +659,9 @@ func (tm *TelegramManager) triggerDebouncedTxtBackup(sm *StorageManager, reason 
 				uniq = append(uniq, r)
 			}
 		}
+		chatTarget := tm.backupTargetChatID
 		tm.backupReasons = nil
+		tm.backupTargetChatID = ""
 		tm.backupTimer = nil
 		tm.mu.Unlock()
 		combined := strings.Join(uniq, "; ")
@@ -604,7 +671,7 @@ func (tm *TelegramManager) triggerDebouncedTxtBackup(sm *StorageManager, reason 
 			exp = exportPlayersPointsTxt(d)
 			return changed
 		})
-		tm.notifyPointsTxtWithExport(sm, combined, exp, targetChatID, 15*time.Second)
+		tm.notifyPointsTxtWithExport(sm, combined, exp, chatTarget, 25*time.Second)
 	})
 	tm.mu.Unlock()
 }
@@ -647,10 +714,10 @@ func (tm *TelegramManager) handleIncomingTelegramDocument(h *Hub, doc map[string
 		return "❌ 未配置 TELEGRAM_BOT_TOKEN，无法下载解析 TXT 文档。"
 	}
 	apiBase := getTelegramAPIBase(h.storage)
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := tm.newHTTPClient(h.storage, 18*time.Second)
 	resp, err := client.Get(fmt.Sprintf("%s/bot%s/getFile?file_id=%s", apiBase, botToken, url.QueryEscape(fileID)))
 	if err != nil {
-		return "❌ 获取 Telegram 文件下载链接失败: " + err.Error()
+		return "❌ 获取 Telegram 文件下载链接失败: " + redactBotToken(err.Error(), botToken)
 	}
 	defer resp.Body.Close()
 	var gf struct {
@@ -663,9 +730,9 @@ func (tm *TelegramManager) handleIncomingTelegramDocument(h *Hub, doc map[string
 	if err := json.NewDecoder(resp.Body).Decode(&gf); err != nil || !gf.OK || gf.Result.FilePath == "" {
 		return "❌ 获取 Telegram 文件下载链接失败: " + gf.Description
 	}
-	dlResp, err := (&http.Client{Timeout: 20 * time.Second}).Get(fmt.Sprintf("%s/file/bot%s/%s", apiBase, botToken, gf.Result.FilePath))
+	dlResp, err := tm.newHTTPClient(h.storage, 25*time.Second).Get(fmt.Sprintf("%s/file/bot%s/%s", apiBase, botToken, gf.Result.FilePath))
 	if err != nil {
-		return "❌ 下载文档失败: " + err.Error()
+		return "❌ 下载文档失败: " + redactBotToken(err.Error(), botToken)
 	}
 	defer dlResp.Body.Close()
 	if dlResp.StatusCode < 200 || dlResp.StatusCode >= 300 {
@@ -1228,14 +1295,27 @@ func (tm *TelegramManager) executeTelegramUpdate(h *Hub, body map[string]interfa
 		})
 		hasToken := getTelegramBotToken(h.storage) != ""
 		docSent := false
+		docErr := ""
 		if chatID != "" && hasToken {
-			docSent = tm.notifyPointsTxtWithExport(h.storage, "管理员手动导出玩家积分TXT榜单", exp, chatID, 6*time.Second)
+			docSent, docErr = tm.notifyPointsTxtWithExportDetailed(h.storage, "管理员手动导出玩家积分TXT榜单", exp, chatID, 12*time.Second)
 		}
-		footer := "\n\n⚠️ _上方已完整展示玩家积分榜单；TXT 文件附件推送超时或受网络限制，请检查反代配置或通过管理端导出下载。_"
+		footer := "\n\n⚠️ _上方已完整展示玩家积分榜单；TXT 文件附件推送受阻，可通过管理端导出下载。_"
 		if docSent {
 			footer = "\n\n📄 *已同步将完整 TXT 榜单文件附件推送到当前 Telegram 会话中！*\n（可随时用于 Termux 硬件故障报废时的全量还原）"
 		} else if chatID == "" || !hasToken {
 			footer = "\n\n💡 _当前未配置主动推送文件通道，上方已完整展示玩家积分榜单。_"
+		} else {
+			if !strings.HasPrefix(docErr, "HTTP 400:") && !strings.HasPrefix(docErr, "HTTP 401:") &&
+				!strings.HasPrefix(docErr, "HTTP 403:") && !strings.HasPrefix(docErr, "HTTP 404:") {
+				go func(cid string, cachedExp exportedPointsTxt) {
+					time.Sleep(1500 * time.Millisecond)
+					tm.notifyPointsTxtWithExport(h.storage, "管理员手动导出玩家积分TXT榜单 (后台补发)", cachedExp, cid, 25*time.Second)
+				}(chatID, exp)
+			}
+			if docErr != "" {
+				safeDiag := stripMarkdownSymbols(truncateRunes(docErr, 140))
+				footer = "\n\n⚠️ 上方已完整展示玩家积分榜单；TXT 文件附件推送超时或受阻 (" + safeDiag + ")，系统正在后台自动补发，如仍未收到请检查网络/反代或通过管理端导出。"
+			}
 		}
 		reply = exp.LeaderboardMarkdown + footer
 
@@ -1994,7 +2074,7 @@ func (tm *TelegramManager) executeTelegramUpdate(h *Hub, body map[string]interfa
 			})
 			req, _ := http.NewRequest(http.MethodPost, getTelegramAPIBase(h.storage)+"/bot"+botToken+"/answerCallbackQuery", bytes.NewReader(payload))
 			req.Header.Set("Content-Type", "application/json")
-			_, _ = (&http.Client{Timeout: 4 * time.Second}).Do(req)
+			_, _ = tm.newHTTPClient(h.storage, 5*time.Second).Do(req)
 		}()
 	}
 
@@ -2026,7 +2106,7 @@ func (tm *TelegramManager) sendTelegramReply(sm *StorageManager, chatID, reply s
 		"parse_mode":   "Markdown",
 		"reply_markup": replyMarkup,
 	})
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := tm.newHTTPClient(sm, 12*time.Second)
 	resp, err := client.Post(apiBase+"/bot"+botToken+"/sendMessage", "application/json", bytes.NewReader(bodyBytes))
 	if err == nil {
 		var out map[string]interface{}
@@ -2073,11 +2153,11 @@ func (tm *TelegramManager) syncTelegramBotCommands(sm *StorageManager, customTok
 		{"command": "broadcast", "description": "📢 发布全服牌桌通告"},
 	}
 
-	client := &http.Client{Timeout: 8 * time.Second}
+	client := tm.newHTTPClient(sm, 10*time.Second)
 	cmdPayload, _ := json.Marshal(map[string]interface{}{"commands": commands})
 	resp, err := client.Post(apiBase+"/bot"+token+"/setMyCommands", "application/json", bytes.NewReader(cmdPayload))
 	if err != nil {
-		return false, err.Error()
+		return false, redactBotToken(err.Error(), token)
 	}
 	defer resp.Body.Close()
 	var out map[string]interface{}
@@ -2230,11 +2310,12 @@ func (tm *TelegramManager) initBotService(h *Hub) {
 	tm.mu.Unlock()
 
 	go func() {
-		client := &http.Client{Timeout: 8 * time.Second}
+		client := tm.newHTTPClient(h.storage, 12*time.Second)
 		if resp, err := client.Get(apiBase + "/bot" + token + "/getMe"); err == nil {
 			var me struct {
-				OK     bool `json:"ok"`
-				Result struct {
+				OK          bool   `json:"ok"`
+				Description string `json:"description"`
+				Result      struct {
 					Username  string `json:"username"`
 					FirstName string `json:"first_name"`
 				} `json:"result"`
@@ -2246,8 +2327,19 @@ func (tm *TelegramManager) initBotService(h *Hub) {
 				tm.status.LastError = nil
 				tm.mu.Unlock()
 				go tm.syncTelegramBotCommands(h.storage, token, apiBase)
+			} else if me.Description != "" {
+				errStr := redactBotToken("getMe: "+me.Description, token)
+				tm.mu.Lock()
+				tm.status.LastError = &errStr
+				tm.mu.Unlock()
 			}
 			_ = resp.Body.Close()
+		} else {
+			errStr := redactBotToken("getMe 失败: "+err.Error(), token)
+			log.Printf("[Telegram] %s", errStr)
+			tm.mu.Lock()
+			tm.status.LastError = &errStr
+			tm.mu.Unlock()
 		}
 
 		modeEnv := strings.ToLower(strings.TrimSpace(h.storage.getEnv("BOT_MODE")))
@@ -2282,7 +2374,25 @@ func (tm *TelegramManager) initBotService(h *Hub) {
 		setURL := fmt.Sprintf("%s/bot%s/setWebhook?url=%s%s&drop_pending_updates=true&allowed_updates=%s",
 			apiBase, token, url.QueryEscape(webhookURL), secParam, url.QueryEscape(`["message","edited_message","channel_post","callback_query"]`))
 		if r2, e2 := client.Get(setURL); e2 == nil {
+			var swOut struct {
+				OK          bool   `json:"ok"`
+				Description string `json:"description"`
+			}
+			_ = json.NewDecoder(r2.Body).Decode(&swOut)
 			_ = r2.Body.Close()
+			if !swOut.OK && swOut.Description != "" {
+				errStr := redactBotToken("setWebhook 失败: "+swOut.Description, token)
+				log.Printf("[Telegram] %s", errStr)
+				tm.mu.Lock()
+				tm.status.LastError = &errStr
+				tm.mu.Unlock()
+			}
+		} else {
+			errStr := redactBotToken("setWebhook 网络失败: "+e2.Error(), token)
+			log.Printf("[Telegram] %s", errStr)
+			tm.mu.Lock()
+			tm.status.LastError = &errStr
+			tm.mu.Unlock()
 		}
 	}()
 }
@@ -2435,9 +2545,9 @@ func registerTelegramRoutes(mux *http.ServeMux, h *Hub, tm *TelegramManager) {
 			apiBase := getTelegramAPIBase(h.storage)
 			fetchURL := fmt.Sprintf("%s/bot%s/setWebhook?url=%s%s&drop_pending_updates=%t&allowed_updates=%s",
 				apiBase, token, url.QueryEscape(webhookURL), secParam, dropPending, url.QueryEscape(`["message","edited_message","channel_post","callback_query"]`))
-			resp, err := (&http.Client{Timeout: 6 * time.Second}).Get(fetchURL)
+			resp, err := tm.newHTTPClient(h.storage, 10*time.Second).Get(fetchURL)
 			if err != nil {
-				serverErrMsg = err.Error()
+				serverErrMsg = redactBotToken(err.Error(), token)
 			} else {
 				var out map[string]interface{}
 				_ = json.NewDecoder(resp.Body).Decode(&out)
@@ -2510,7 +2620,7 @@ func registerTelegramRoutes(mux *http.ServeMux, h *Hub, tm *TelegramManager) {
 			expectedWebhook = normURL + "/api/telegram/webhook"
 		}
 		apiBase := getTelegramAPIBase(h.storage)
-		resp, err := (&http.Client{Timeout: 4 * time.Second}).Get(apiBase + "/bot" + token + "/getWebhookInfo")
+		resp, err := tm.newHTTPClient(h.storage, 8*time.Second).Get(apiBase + "/bot" + token + "/getWebhookInfo")
 		if err != nil {
 			sendJSON(w, http.StatusOK, map[string]interface{}{
 				"success":            false,
@@ -2577,9 +2687,9 @@ func registerTelegramRoutes(mux *http.ServeMux, h *Hub, tm *TelegramManager) {
 			if token != "" {
 				apiBase := getTelegramAPIBase(h.storage)
 				t0 := time.Now()
-				resp, err := (&http.Client{Timeout: 8 * time.Second}).Get(apiBase + "/bot" + token + "/getMe")
+				resp, err := tm.newHTTPClient(h.storage, 10*time.Second).Get(apiBase + "/bot" + token + "/getMe")
 				if err != nil {
-					connTest = map[string]interface{}{"ok": false, "error": err.Error()}
+					connTest = map[string]interface{}{"ok": false, "error": redactBotToken(err.Error(), token)}
 				} else {
 					var me struct {
 						OK     bool `json:"ok"`

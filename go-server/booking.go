@@ -676,15 +676,16 @@ func settleSingleBookingTableForUser(car *ServerMultiBookingCarriage, tbl *Serve
 }
 
 func getLatest0600CycleCutoff(now time.Time) (cycleKey string, cutoffMs int64, dateStr string) {
-	cutoff := time.Date(now.Year(), now.Month(), now.Day(), 6, 0, 0, 0, now.Location())
-	if now.Before(cutoff) {
+	t := now.In(shanghaiZone)
+	cutoff := time.Date(t.Year(), t.Month(), t.Day(), 6, 0, 0, 0, shanghaiZone)
+	if t.Before(cutoff) {
 		cutoff = cutoff.AddDate(0, 0, -1)
 	}
 	return cutoff.Format("2006-01-02") + "_0600", cutoff.UnixMilli(), cutoff.Format("2006-01-02")
 }
 
 func run0600SweepLocked(bm *BookingManager, st *ServerBookingStore, onlyUserID string, forceIncludeGraceUserID string) []BookingSettledNotification {
-	now := time.Now()
+	now := time.Now().In(shanghaiZone)
 	nowMillis := now.UnixMilli()
 	cycleKey, cutoffMs, dateStr := getLatest0600CycleCutoff(now)
 
@@ -1246,7 +1247,7 @@ func (bm *BookingManager) SimulateSettlement(sceneMode, userID, reqCid string, r
 
 	rec := BookingSettlementRecord{
 		ID:                 "sim-" + itoa(int(nowMs()&0x7fffffff)),
-		DateStr:            time.Now().Format("2006-01-02"),
+		DateStr:            time.Now().In(shanghaiZone).Format("2006-01-02"),
 		SceneMode:          car.SceneMode,
 		CarriageNumber:     car.CarriageNumber,
 		SettledTablesCount: len(summaries),

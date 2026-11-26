@@ -521,7 +521,7 @@ func setupRoutes(h *Hub, tm *TelegramManager) http.Handler {
 		}
 		if !isLocal {
 			headURL := fmt.Sprintf("https://ghproxy.net/https://github.com/%s/releases/download/latest-apk/%s", repo, fileName)
-			if resp, err := (&http.Client{Timeout: 2500 * time.Millisecond}).Head(headURL); err == nil {
+			if resp, err := newResilientHTTPClient(h.storage, 2500*time.Millisecond, true).Head(headURL); err == nil {
 				if cl := resp.Header.Get("Content-Length"); cl != "" {
 					if sz, pErr := strconv.ParseInt(cl, 10, 64); pErr == nil && sz >= 4200000 {
 						fileSize = sz
@@ -628,7 +628,7 @@ func setupRoutes(h *Hub, tm *TelegramManager) http.Handler {
 			return
 		}
 
-		client := &http.Client{Timeout: 2500 * time.Millisecond}
+		client := newResilientHTTPClient(h.storage, 2500*time.Millisecond, true)
 		endpoints := []string{
 			fmt.Sprintf("https://fanyi.baidu.com/gettts?lan=zh&per=%s&text=%s&spd=6&source=web", per, url.QueryEscape(speechText)),
 			fmt.Sprintf("https://tts.baidu.com/text2audio?cuid=baike&lan=ZH&ctp=1&per=%s&padd=&tp=1&tex=%s", per, url.QueryEscape(speechText)),
@@ -679,7 +679,7 @@ func setupRoutes(h *Hub, tm *TelegramManager) http.Handler {
 		edgeReq, _ := http.NewRequest(http.MethodPost, "https://speech.platform.bing.com/consumer/speech/synthesize/readaloud/single/v1?trustedclienttoken=6A5AA1D4EA2D4738320C0F880E4CB756", bytes.NewReader(edgeBody))
 		edgeReq.Header.Set("Content-Type", "application/json")
 		edgeReq.Header.Set("User-Agent", "Mozilla/5.0 Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0")
-		if resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(edgeReq); err == nil {
+		if resp, err := newResilientHTTPClient(h.storage, 2*time.Second, true).Do(edgeReq); err == nil {
 			data, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 			status := resp.StatusCode
 			_ = resp.Body.Close()

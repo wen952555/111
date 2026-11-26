@@ -70,9 +70,9 @@ func itoa(n int) string {
 
 func timeHHMM(ts int64) string {
 	if ts <= 0 {
-		return time.Now().Format("15:04")
+		return time.Now().In(shanghaiZone).Format("15:04")
 	}
-	return time.UnixMilli(ts).Format("15:04")
+	return time.UnixMilli(ts).In(shanghaiZone).Format("15:04")
 }
 
 func (s *StorageManager) loadEnvFile() {
@@ -107,9 +107,7 @@ func (s *StorageManager) loadEnvFile() {
 		}
 	}
 	s.envMu.Lock()
-	for k, v := range loaded {
-		s.envMap[k] = v
-	}
+	s.envMap = loaded
 	s.envMu.Unlock()
 }
 
