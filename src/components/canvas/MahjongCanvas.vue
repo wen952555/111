@@ -1309,8 +1309,14 @@ function handleReconnectSync(msg: any) {
   stopTurnCountdown();
   stopClaimCountdown();
   cleanDealingTimers();
+  const bs = msg.boardState;
+  const deal = msg.deal;
+  const isServerEnded = bs?.phase === 'ended' || msg.room?.status === 'finished';
+
   isRollingDice.value = false;
-  dealingPhase.value = 'playing';
+  if (!isServerEnded) {
+    dealingPhase.value = 'playing';
+  }
   handFlipProgress.value = 1;
   isWaitingServerClaimWindow.value = false;
   clearOnlinePendingFlags();
@@ -1318,10 +1324,6 @@ function handleReconnectSync(msg: any) {
   lastOptimisticDrawId = null;
   lastOptimisticSuppTileId = null;
   lastDrawnTileIdByRelSeat.fill(null);
-
-  const bs = msg.boardState;
-  const deal = msg.deal;
-  const isServerEnded = bs?.phase === 'ended' || msg.room?.status === 'finished';
 
   if (Array.isArray(msg.players)) {
     msg.players.forEach((p: any) => {

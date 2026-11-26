@@ -563,6 +563,7 @@ import {
   YansanPlayRecord,
   YansanSeatBelief,
   getYansanComboLabel,
+  decomposeYansanHand,
 } from '../../engine/yansanRules';
 
 interface Card {
@@ -1565,7 +1566,7 @@ function sortCards(c: Card[]): Card[] {
 }
 
 const finishedSeats = reactive<number[]>([]);
-const allianceScoreResult = ref<{ winnerAlliance: string; score: number; summary: string; seatScores?: number[] } | null>(null);
+const allianceScoreResult = ref<{ winnerAlliance: string; score: number; summary: string; seatScores?: number[]; isTie?: boolean } | null>(null);
 
 const isDealingCeremony = ref(false);
 const lastAppliedDealId = ref<string>('');

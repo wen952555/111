@@ -1041,6 +1041,15 @@ export interface ChatMessageItem {
   type?: 'message' | 'notice';
 }
 
+export interface VoiceRolePhrase {
+  id: string;
+  roleName: string;
+  roleIcon: string;
+  pitch: number;
+  rate: number;
+  isFemale: boolean;
+}
+
 const props = defineProps<{
   currentUser: UserProfile;
   ws: WebSocket | null;
@@ -1236,7 +1245,7 @@ const filteredMessages = computed(() => {
   }
   if (currentChannel.value === 'scene') {
     return activeList.filter(m => {
-      return m.channel === 'scene' || (m.sceneMode === props.activeSceneMode);
+      return m.channel === 'scene' || (Boolean(props.activeSceneMode) && m.sceneMode === props.activeSceneMode);
     });
   }
   return activeList.filter(m => m.type === 'notice' || m.channel === 'notice' || m.action === 'challenge' || m.sender.includes('BOT'));
@@ -1270,6 +1279,10 @@ const ALL_SCENE_DEFINITIONS: SceneOverviewItem[] = [
   { gameType: 'mahjong', gameName: '国标麻将', icon: '🀄', mode: 'standard-6', name: '经典国标 · 六码场', max: 4, desc: '传统碰杠听胡' },
   { gameType: 'mahjong', gameName: '国标麻将', icon: '🀄', mode: 'standard-10', name: '经典国标 · 十码场', max: 4, desc: '十码经典刺激对局' },
 ];
+
+const YANSAN_SCENES = ALL_SCENE_DEFINITIONS.filter((s) => s.gameType === 'yansan');
+const SHISANSHUI_SCENES = ALL_SCENE_DEFINITIONS.filter((s) => s.gameType === 'shisanshui');
+const MAHJONG_SCENES = ALL_SCENE_DEFINITIONS.filter((s) => s.gameType === 'mahjong');
 
 const allSceneListWithStats = computed(() => {
   const onlineList = props.onlinePlayers || [];
@@ -1963,7 +1976,11 @@ function playVoiceBroadcast(audioUrl: string, sender: string, duration = 2, mess
   try {
     if (activePlayingAudio) { try { activePlayingAudio.pause(); } catch {} activePlayingAudio = null; }
     soundFX.startVoiceChatPlayback();
-    const audio = new Audio(audioUrl);
+    const audio = new Audio();
+    if (!audioUrl.startsWith('data:') && !audioUrl.startsWith('blob:')) {
+      audio.crossOrigin = 'anonymous';
+    }
+    audio.src = audioUrl;
     audio.volume = 1.0;
     activePlayingAudio = audio;
     activePlayingVoice.value = { sender, duration: Math.max(1, duration) };

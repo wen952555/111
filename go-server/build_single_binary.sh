@@ -20,8 +20,13 @@ if [ ! -d "dist" ] || [ ! -f "dist/index.html" ]; then
   if command -v npm >/dev/null 2>&1; then
     echo "[1/4] 正在使用 Vite 编译最新前端静态资源..."
     npm run build
+  elif [ -f "prebuilt/dist-core.tar.gz" ] && tar -tzf prebuilt/dist-core.tar.gz >/dev/null 2>&1; then
+    echo "[1/4] 正在解压内置预编译前端包 prebuilt/dist-core.tar.gz + public/..."
+    rm -rf dist && mkdir -p dist
+    tar -xzf prebuilt/dist-core.tar.gz
+    [ -d "public" ] && cp -r public/. dist/
   else
-    echo "[错误] 未找到 dist/index.html 且本机未安装 npm。请先同步 dist.tar.gz 或在开发机构建 dist/。"
+    echo "[错误] 未找到 dist/index.html 且本机未安装 npm，亦无 prebuilt/dist-core.tar.gz。"
     exit 1
   fi
 fi

@@ -141,3 +141,84 @@ func TestHealthAuthAndCORS(t *testing.T) {
 		t.Fatalf("expected login success, got %v", loginResp)
 	}
 }
+
+func TestVoiceCORSAndSceneSwitchAutoHost(t *testing.T) {
+	withTempWorkspace(t)
+	sm := newStorageManager()
+	bm := newBookingManager(sm)
+	hub := newHub(sm, bm)
+	tm := newTelegramManager()
+	handler := setupRoutes(hub, tm)
+
+	// 1. /api/voice/ endpoint allows public CORS for WebAudio gain playback
+	voiceReq := httptest.NewRequest(http.MethodGet, "/api/voice/sample.webm", nil)
+	voiceReq.Header.Set("Origin", "https://external.example.com")
+	voiceRec := httptest.NewRecorder()
+	handler.ServeHTTP(voiceRec, voiceReq)
+	if got := voiceRec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("expected Access-Control-Allow-Origin '*' on /api/voice/, got %q", got)
+	}
+
+	// 2. Switching scenes while in an active room marks AutoManagedSeats and disconnects SocketID
+	c := &WSClient{
+		id:   "sock-switch-1",
+		send: make(chan []byte, 32),
+	}
+	hub.clientsMu.Lock()
+	hub.clients[c.id] = c
+	hub.clientsMu.Unlock()
+
+	oldRoomID := "ROOM-ACTIVE-1"
+	bs := createDefaultBoardState(oldRoomID, "yansan")
+	bs.Phase = "playing"
+	hub.roomMu.Lock()
+	hub.sceneRooms[oldRoomID] = &SceneWaitingRoom{
+		ID:         oldRoomID,
+		GameType:   "yansan",
+		SceneMode:  "yansan-5-10",
+		Status:     "playing",
+		MaxPlayers: 4,
+		Players: []ScenePlayer{
+			{ID: "u-switch-1", Name: "玩家甲", Seat: 0, Coins: 500, SocketID: c.id},
+			{ID: "u-other-2", Name: "玩家乙", Seat: 1, Coins: 500, SocketID: "sock-other-2"},
+		},
+	}
+	hub.rooms[oldRoomID] = &RoomState{
+		ID:         oldRoomID,
+		GameType:   "yansan",
+		Status:     "playing",
+		BoardState: bs,
+		Players: []ScenePlayer{
+			{ID: "u-switch-1", Name: "玩家甲", Seat: 0, Coins: 500, SocketID: c.id},
+			{ID: "u-other-2", Name: "玩家乙", Seat: 1, Coins: 500, SocketID: "sock-other-2"},
+		},
+	}
+	hub.roomMu.Unlock()
+
+	hub.handleSceneJoin(c, map[string]interface{}{
+		"gameType":  "mahjong",
+		"sceneMode": "standard-6",
+		"player": map[string]interface{}{
+			"id":     "u-switch-1",
+			"name":   "玩家甲",
+			"coins":  float64(500),
+			"rating": float64(1500),
+		},
+	})
+
+	hub.roomMu.RLock()
+	oldSceneRoom := hub.sceneRooms[oldRoomID]
+	oldAuthRoom := hub.rooms[oldRoomID]
+	hub.roomMu.RUnlock()
+
+	if oldSceneRoom == nil || !oldSceneRoom.Players[0].IsAutoManaged || !oldSceneRoom.Players[0].IsDisconnected || oldSceneRoom.Players[0].SocketID != "" {
+		t.Fatalf("expected old sceneRoom player 0 disconnected & auto-managed with cleared socketId, got %+v", oldSceneRoom)
+	}
+	if oldAuthRoom == nil || oldAuthRoom.BoardState == nil || !oldAuthRoom.BoardState.AutoManagedSeats[0] {
+		t.Fatalf("expected AutoManagedSeats[0] = true on auth room after scene switch")
+	}
+	if !oldAuthRoom.Players[0].IsAutoManaged || oldAuthRoom.Players[0].SocketID != "" {
+		t.Fatalf("expected auth room player 0 synced as auto-managed with empty socketId, got %+v", oldAuthRoom.Players[0])
+	}
+}
+

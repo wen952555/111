@@ -113,7 +113,7 @@
             </div>
             <div v-if="!testResult.ok" class="mt-1 text-[10px] text-[#3C2C1E] leading-normal">
               💡 <strong>排查提示：</strong>
-              若使用 Termux，请确保已在手机终端执行 <code>npm start</code> 启动服务；若手机与电脑在同一 WiFi，确保手机填写的 IP 与端口正确。
+              若使用 Termux / Linux，请确保已通过 <code>bash deploy_termux_native.sh</code> 或 <code>./go-server/mingju-single-app</code> 启动 Go 服务；若手机与电脑在同一 WiFi，确保手机填写的 IP 与端口（默认 3000）正确。
             </div>
           </div>
 

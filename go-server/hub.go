@@ -2734,10 +2734,77 @@ func (h *Hub) handleSceneJoin(client *WSConn, msg map[string]interface{}) {
 		isOtherFinished := otherRoom.Status == "finished" || (authOther != nil && authOther.BoardState != nil && authOther.BoardState.Phase == "ended")
 		if !isSameScene || isOtherFinished {
 			if !isOtherFinished && (otherRoom.Status == "playing" || otherRoom.Status == "starting") {
+				var switchedPlayers []ScenePlayer
 				for i := range otherRoom.Players {
 					if (otherRoom.Players[i].ID != "" && otherRoom.Players[i].ID == p.ID) || otherRoom.Players[i].SocketID == client.id {
 						otherRoom.Players[i].IsDisconnected = true
 						otherRoom.Players[i].IsAutoManaged = true
+						otherRoom.Players[i].SocketID = ""
+						switchedPlayers = append(switchedPlayers, otherRoom.Players[i])
+					}
+				}
+				if len(switchedPlayers) > 0 {
+					if authOther != nil {
+						for _, sp := range switchedPlayers {
+							for i := range authOther.Players {
+								if authOther.Players[i].ID == sp.ID || authOther.Players[i].Seat == sp.Seat {
+									authOther.Players[i].IsDisconnected = true
+									authOther.Players[i].IsAutoManaged = true
+									authOther.Players[i].SocketID = ""
+								}
+							}
+							if authOther.BoardState == nil {
+								authOther.BoardState = createDefaultBoardState(authOther.ID, authOther.GameType)
+							}
+							if authOther.BoardState.AutoManagedSeats == nil {
+								authOther.BoardState.AutoManagedSeats = map[int]bool{}
+							}
+							authOther.BoardState.AutoManagedSeats[sp.Seat] = true
+							if authOther.TurnSeat == sp.Seat {
+								authOther.LastTurnTs = nowMs() - 2000
+							}
+						}
+					}
+					roomRef := authOther
+					if roomRef == nil {
+						roomRef = &RoomState{ID: otherRoom.ID, Players: otherRoom.Players}
+					}
+					h.sendSanitizedToRoomLocked(roomRef, func(_ int, _ ScenePlayer) interface{} {
+						return map[string]interface{}{
+							"type":       "scene_room_update",
+							"roomId":     otherRoom.ID,
+							"gameType":   otherRoom.GameType,
+							"sceneMode":  otherRoom.SceneMode,
+							"players":    otherRoom.Players,
+							"maxPlayers": otherRoom.MaxPlayers,
+							"status":     otherRoom.Status,
+						}
+					})
+					for _, sp := range switchedPlayers {
+						spCopy := sp
+						h.sendSanitizedToRoomLocked(roomRef, func(rSeat int, _ ScenePlayer) interface{} {
+							evt := map[string]interface{}{
+								"action":         "set_auto_host",
+								"seat":           spCopy.Seat,
+								"absSeat":        spCopy.Seat,
+								"isAutoManaged":  true,
+								"isAutoHost":     true,
+								"isDisconnected": true,
+								"playerName":     spCopy.Name,
+							}
+							var bs *AuthoritativeBoardState
+							if authOther != nil {
+								bs = authOther.BoardState
+							}
+							return map[string]interface{}{
+								"type":       "game_event",
+								"roomId":     otherRoom.ID,
+								"seat":       spCopy.Seat,
+								"event":      evt,
+								"payload":    evt,
+								"boardState": sanitizeBoardStateForSeat(bs, otherRoom.GameType, rSeat),
+							}
+						})
 					}
 				}
 			} else {

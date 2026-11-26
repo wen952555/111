@@ -353,9 +353,10 @@ import {
   fetchCloudPointsLedger,
   recordPointsTx,
   PointsTransaction,
+  UserProfile,
 } from '../utils/storage';
 
-interface UserProfile {
+interface SearchedRecipient {
   id: string;
   name: string;
   phone: string;
@@ -387,7 +388,7 @@ const userLevel = computed(() => Math.max(1, Math.floor(userRating.value / 400))
 // Transfer State
 const searchPhone = ref('');
 const searchError = ref('');
-const searchedUser = ref<UserProfile | null>(null);
+const searchedUser = ref<SearchedRecipient | null>(null);
 const transferAmount = ref<number>(500);
 const transferMessage = ref('');
 const transferSuccess = ref(false);

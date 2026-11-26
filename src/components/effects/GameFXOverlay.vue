@@ -129,6 +129,8 @@ import { ref, onMounted, onBeforeUnmount } from 'vue';
 export type FXType =
   | 'bomb'
   | 'rocket'
+  | 'qianggong'
+  | 'supreme_dragon'
   | 'airplane'
   | 'straight'
   | 'gunshot'
@@ -170,7 +172,7 @@ function trigger(type: FXType) {
   }, 2200);
 
   // Screen shake on heavy impact
-  if (type === 'bomb' || type === 'rocket' || type === 'hu' || type === 'grand_slam') {
+  if (type === 'bomb' || type === 'rocket' || type === 'qianggong' || type === 'supreme_dragon' || type === 'hu' || type === 'grand_slam') {
     isShaking.value = true;
     if (shakeTimer) clearTimeout(shakeTimer);
     shakeTimer = setTimeout(() => {
@@ -190,7 +192,7 @@ function spawnParticlesForEffect(type: FXType) {
   const cx = w / 2;
   const cy = h / 2;
 
-  if (type === 'bomb' || type === 'rocket') {
+  if (type === 'bomb' || type === 'rocket' || type === 'qianggong') {
     // Shockwave ring
     particles.push({
       x: cx,
@@ -280,7 +282,7 @@ function spawnParticlesForEffect(type: FXType) {
         type: 'confetti',
       });
     }
-  } else if (type === 'straight') {
+  } else if (type === 'straight' || type === 'supreme_dragon') {
     // Lightning sparks across horizontal line
     for (let i = 0; i < 50; i++) {
       particles.push({

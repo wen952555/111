@@ -135,13 +135,24 @@ echo -e "\n${CYAN}[3/5] 同步前端静态资源 dist/ 并编译 Go 单体二进
 if [ "$UPDATE_DIST" = true ] || [ ! -f "dist/index.html" ]; then
   REMOTE_URL=$(git config --get remote.origin.url 2>/dev/null || true)
   REPO_SLUG=""
-  if [[ "$REMOTE_URL" =~ github\.com[:/]([^/]+/[^/.]+)(\.git)?$ ]]; then
+  if [[ "$REMOTE_URL" =~ github\.com[:/]([^/]+/[^/]+?)(\.git)?$ ]]; then
     REPO_SLUG="${BASH_REMATCH[1]}"
+    REPO_SLUG="${REPO_SLUG%.git}"
   fi
   if [ -n "$REPO_SLUG" ]; then
     DL_URL="https://github.com/${REPO_SLUG}/releases/download/dist-latest/dist.tar.gz"
     echo -e "${AMBER}  -> 正在下载最新前端静态包 dist.tar.gz...${NC}"
-    if curl -fsSL --connect-timeout 15 "$DL_URL" -o dist.tar.gz; then
+    rm -f dist.tar.gz
+    DL_OK=false
+    if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+      gh release download dist-latest -R "$REPO_SLUG" -p "dist.tar.gz" -O dist.tar.gz >/dev/null 2>&1 && DL_OK=true || DL_OK=false
+    fi
+    if [ "$DL_OK" = false ]; then
+      CURL_ARGS=(-fsSL --connect-timeout 10 --max-time 45)
+      [ -n "${GITHUB_TOKEN:-}" ] && CURL_ARGS+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+      curl "${CURL_ARGS[@]}" "$DL_URL" -o dist.tar.gz 2>/dev/null && DL_OK=true || DL_OK=false
+    fi
+    if [ "$DL_OK" = true ] && tar -tzf dist.tar.gz >/dev/null 2>&1; then
       rm -rf dist
       tar -xzf dist.tar.gz
       rm -f dist.tar.gz
@@ -149,10 +160,22 @@ if [ "$UPDATE_DIST" = true ] || [ ! -f "dist/index.html" ]; then
       rm -f dist.tar.gz
     fi
   fi
+  if [ ! -f "dist/index.html" ]; then
+    if [ -f "go-server/dist/index.html" ]; then
+      mkdir -p dist && cp -r go-server/dist/. dist/
+    elif [ -f "prebuilt/dist-core.tar.gz" ] && tar -tzf prebuilt/dist-core.tar.gz >/dev/null 2>&1; then
+      rm -rf dist && mkdir -p dist
+      tar -xzf prebuilt/dist-core.tar.gz
+      [ -d "public" ] && cp -r public/. dist/
+      echo -e "${GREEN}  -> 已启用仓库内置预编译前端包 prebuilt/dist-core.tar.gz + public/ 资源${NC}"
+    elif command -v npm >/dev/null 2>&1; then
+      npm install --no-audit --no-fund && npm run build
+    fi
+  fi
 fi
 
 if [ ! -f "dist/index.html" ]; then
-  echo -e "${RED}[错误] 缺少 dist/index.html，请从 GitHub Releases 下载 dist.tar.gz 解压到 ${SCRIPT_DIR}/dist/${NC}"
+  echo -e "${RED}[错误] 缺少 dist/index.html，请从 GitHub Releases 下载 dist.tar.gz 或保留 prebuilt/dist-core.tar.gz${NC}"
   exit 1
 fi
 

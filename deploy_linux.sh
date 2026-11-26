@@ -191,20 +191,33 @@ fi
 if [ "$NEED_DIST_CHECK" = true ]; then
   REMOTE_URL=$(git config --get remote.origin.url 2>/dev/null || true)
   REPO_SLUG=""
-  if [[ "$REMOTE_URL" =~ github\.com[:/]([^/]+/[^/.]+)(\.git)?$ ]]; then
+  if [[ "$REMOTE_URL" =~ github\.com[:/]([^/]+/[^/]+?)(\.git)?$ ]]; then
     REPO_SLUG="${BASH_REMATCH[1]}"
+    REPO_SLUG="${REPO_SLUG%.git}"
   fi
+  DIST_UPDATED=false
   if [ -n "$REPO_SLUG" ]; then
     DL_URL="https://github.com/${REPO_SLUG}/releases/download/dist-latest/dist.tar.gz"
-    REMOTE_ETAG=$(curl -fsSLI --connect-timeout 10 "$DL_URL" 2>/dev/null | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r' | tail -n 1 || true)
+    REMOTE_ETAG=$(curl -fsSLI --connect-timeout 8 --max-time 15 "$DL_URL" 2>/dev/null | awk 'tolower($1)=="etag:"{print $2}' | tr -d '\r' | tail -n 1 || true)
     SAVED_ETAG=""
     [ -f "dist/.release-etag" ] && SAVED_ETAG=$(cat "dist/.release-etag" 2>/dev/null || true)
 
     if [ "$UPDATE_DIST" = false ] && [ -f "dist/index.html" ] && [ -n "$REMOTE_ETAG" ] && [ "$REMOTE_ETAG" = "$SAVED_ETAG" ]; then
       echo -e "${AMBER}  -> 远端 dist-latest 版本与本地一致 (ETag 未变更)，跳过下载${NC}"
+      DIST_UPDATED=true
     else
       echo -e "${AMBER}  -> 正在下载最新前端静态包 dist.tar.gz...${NC}"
-      if curl -fsSL --connect-timeout 15 "$DL_URL" -o dist.tar.gz; then
+      rm -f dist.tar.gz
+      DL_OK=false
+      if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
+        gh release download dist-latest -R "$REPO_SLUG" -p "dist.tar.gz" -O dist.tar.gz >/dev/null 2>&1 && DL_OK=true || DL_OK=false
+      fi
+      if [ "$DL_OK" = false ]; then
+        CURL_ARGS=(-fsSL --connect-timeout 10 --max-time 45)
+        [ -n "${GITHUB_TOKEN:-}" ] && CURL_ARGS+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+        curl "${CURL_ARGS[@]}" "$DL_URL" -o dist.tar.gz 2>/dev/null && DL_OK=true || DL_OK=false
+      fi
+      if [ "$DL_OK" = true ] && tar -tzf dist.tar.gz >/dev/null 2>&1; then
         rm -rf dist
         tar -xzf dist.tar.gz
         rm -f dist.tar.gz
@@ -212,20 +225,36 @@ if [ "$NEED_DIST_CHECK" = true ]; then
         printf '%s' "$CURRENT_FRONTEND_HASH" > dist/.frontend-hash
         [ -n "$REMOTE_ETAG" ] && printf '%s' "$REMOTE_ETAG" > dist/.release-etag
         echo -e "${GREEN}  -> 前端静态包 dist.tar.gz 下载解压完成${NC}"
+        DIST_UPDATED=true
       else
         rm -f dist.tar.gz
-        echo -e "${AMBER}  -> 未能下载远端 dist.tar.gz，检查本地打包条件...${NC}"
+        echo -e "${AMBER}  -> 未能下载远端 dist.tar.gz，检查本地打包/内置预编译资源...${NC}"
       fi
     fi
   fi
 
-  # 若仍缺少 dist/index.html 且当前开发机恰好自带 npm，兜底触发前端构建
-  if [ ! -f "dist/index.html" ] && command -v npm >/dev/null 2>&1; then
-    echo -e "${AMBER}  -> 检测到本地存在 npm，兜底执行前端 Vite 构建...${NC}"
-    npm install --no-audit --no-fund
-    npm run build
-    mkdir -p dist
-    printf '%s' "$CURRENT_FRONTEND_HASH" > dist/.frontend-hash
+  if [ "$DIST_UPDATED" = false ]; then
+    if [ -f "dist/index.html" ] && [ "$UPDATE_DIST" = false ]; then
+      echo -e "${GREEN}  -> 保留本地已有 dist/index.html${NC}"
+    elif [ -f "go-server/dist/index.html" ]; then
+      mkdir -p dist
+      cp -r go-server/dist/. dist/
+      printf '%s' "$CURRENT_FRONTEND_HASH" > dist/.frontend-hash
+      echo -e "${GREEN}  -> 已从 go-server/dist 恢复前端静态资源${NC}"
+    elif command -v npm >/dev/null 2>&1; then
+      echo -e "${AMBER}  -> 检测到本地存在 npm，执行前端 Vite 构建...${NC}"
+      npm install --no-audit --no-fund
+      npm run build
+      mkdir -p dist
+      printf '%s' "$CURRENT_FRONTEND_HASH" > dist/.frontend-hash
+    elif [ -f "prebuilt/dist-core.tar.gz" ] && tar -tzf prebuilt/dist-core.tar.gz >/dev/null 2>&1; then
+      rm -rf dist
+      mkdir -p dist
+      tar -xzf prebuilt/dist-core.tar.gz
+      [ -d "public" ] && cp -r public/. dist/
+      printf '%s' "$CURRENT_FRONTEND_HASH" > dist/.frontend-hash
+      echo -e "${GREEN}  -> 已启用仓库内置预编译前端包 prebuilt/dist-core.tar.gz + public/ 资源${NC}"
+    fi
   fi
 else
   mkdir -p dist
@@ -234,7 +263,7 @@ else
 fi
 
 if [ ! -f "dist/index.html" ]; then
-  echo -e "${RED}[错误] 缺少 dist/index.html，请从 GitHub Actions Releases 下载 dist.tar.gz 解压到 ${SCRIPT_DIR}/dist/${NC}"
+  echo -e "${RED}[错误] 缺少 dist/index.html，请确认仓库 Actions 已生成 dist-latest 或存在 prebuilt/dist-core.tar.gz${NC}"
   exit 1
 fi
 

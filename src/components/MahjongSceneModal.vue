@@ -19,7 +19,7 @@
           <h2 class="text-sm sm:text-base md:text-lg font-black text-[#3C2C1E] font-serif-title flex items-center gap-2">
             <span>雀神茶社 · 麻将玩法场景选择</span>
             <span class="text-[9px] sm:text-[10px] px-2 py-0.5 rounded-full bg-[#FAF4E8] text-[#3C2C1E] border border-[#D8C7B0] font-mono font-bold">
-              10分底分 · 准入100分
+              10分底分 · 准入100~200分
             </span>
           </h2>
           <p class="text-[9px] sm:text-[10px] text-[#6B5744] font-mono mt-0.5 truncate">
@@ -162,7 +162,7 @@
         <!-- 4. Far Right: Button & Action -->
         <div class="flex flex-col items-end justify-center gap-1.5 shrink-0 pl-2">
           <span class="text-[10px] sm:text-xs font-mono font-bold text-[#5C4533]">
-            🪙 100 分
+            🪙 {{ s.requiredCoins }} 分
           </span>
           <button
             type="button"
@@ -213,6 +213,7 @@ interface SceneItem {
   iconBg: string;
   maCount: number;
   maCountColor: string;
+  requiredCoins: number;
   subHighlight: string;
   ruleBoxBg: string;
   specialRuleTitle: string;
@@ -244,6 +245,7 @@ const SCENES: SceneItem[] = [
     iconBg: 'bg-amber-900/40 border-amber-500/40 text-amber-300',
     maCount: 6,
     maCountColor: 'text-amber-400',
+    requiredCoins: 100,
     subHighlight: '一五九/红中东风中码',
     ruleBoxBg: 'bg-black/30',
     specialRuleTitle: '中码奖励',
@@ -261,6 +263,7 @@ const SCENES: SceneItem[] = [
     iconBg: 'bg-emerald-900/40 border-emerald-500/40 text-emerald-300',
     maCount: 10,
     maCountColor: 'text-emerald-400',
+    requiredCoins: 100,
     subHighlight: '连开十码大赏',
     ruleBoxBg: 'bg-black/30',
     specialRuleTitle: '十码连开',
@@ -278,6 +281,7 @@ const SCENES: SceneItem[] = [
     iconBg: 'bg-rose-900/40 border-rose-500/40 text-rose-300',
     maCount: 6,
     maCountColor: 'text-rose-400',
+    requiredCoins: 100,
     subHighlight: '无红中自摸奖8码',
     ruleBoxBg: 'bg-rose-950/20',
     specialRuleTitle: '摸4张红中胡牌',
@@ -295,6 +299,7 @@ const SCENES: SceneItem[] = [
     iconBg: 'bg-purple-900/40 border-purple-500/40 text-purple-300',
     maCount: 10,
     maCountColor: 'text-purple-300',
+    requiredCoins: 200,
     subHighlight: '无红中自摸奖12码',
     ruleBoxBg: 'bg-purple-950/20',
     specialRuleTitle: '摸4张红中胡牌',

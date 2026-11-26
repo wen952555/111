@@ -771,6 +771,9 @@
     <!-- 5. Android Termux 部署指南与性能监控弹窗 -->
     <TermuxDeploySection
       v-if="showTermuxModal"
+      :ws-connected="wsConnected"
+      :ws-rtt="wsRtt"
+      :packet-logs="packetLogs"
       :is-modal="true"
       @close="showTermuxModal = false"
     />
@@ -1392,12 +1395,12 @@ async function handleDirectDownloadApk(event?: MouseEvent) {
       const reader = response.body?.getReader();
       if (reader) {
         if (event) event.preventDefault(); // 已由 Blob 接管下载，阻止 <a> 的默认行为避免重复触发
-        const chunks: Uint8Array[] = [];
+        const chunks: BlobPart[] = [];
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           if (value) {
-            chunks.push(value);
+            chunks.push(new Uint8Array(value));
             loaded += value.length;
             if (total > 0) {
               const pct = Math.min(99, Math.round((loaded / total) * 100));
@@ -2540,7 +2543,9 @@ function connectWs(forceReconnect = false) {
         }
       } else if (msg.type === 'scene_join_rejected') {
         activeRoomId.value = '';
-        promptInsufficientCoins(activeGameType.value, activeSceneMode.value, msg.requiredCoins || 100);
+        if (activeGameType.value) {
+          promptInsufficientCoins(activeGameType.value, activeSceneMode.value, msg.requiredCoins || 100);
+        }
         returnToLobby();
       } else if (msg.type === 'room_join_rejected') {
         const failedRoom = rooms.value.find((rm) => rm.id === msg.roomId);
@@ -2599,18 +2604,19 @@ function connectWs(forceReconnect = false) {
             }
           }
           if (msg.room.id) {
+            const resolvedGameType = (activeGameType.value || msg.room.gameType || 'yansan') as GameType;
             const existingIdx = rooms.value.findIndex((r) => r.id === msg.room.id);
             const roomPatch = {
               id: msg.room.id,
-              title: `${getSceneDisplayName(activeGameType.value, activeSceneMode.value)} · 纯真人争霸局`,
-              gameType: activeGameType.value,
+              title: `${getSceneDisplayName(resolvedGameType, activeSceneMode.value)} · 纯真人争霸局`,
+              gameType: resolvedGameType,
               status: msg.room.status || (isFinishedRoom ? 'finished' : 'playing'),
               players: currentWaitingRoomPlayers.value,
               spectators: 0,
               turnSeat: msg.boardState?.turnSeat ?? msg.deal?.starterSeat ?? 0,
               moveCount: msg.boardState?.moveCount ?? 0,
               deal: msg.deal || currentRoomDeal.value,
-              modeLabel: `${getSceneDisplayName(activeGameType.value, activeSceneMode.value)} · 实时对决`,
+              modeLabel: `${getSceneDisplayName(resolvedGameType, activeSceneMode.value)} · 实时对决`,
               chat: existingIdx !== -1 ? rooms.value[existingIdx].chat || [] : [],
               boardState: msg.boardState || null,
             } as any;
@@ -2728,19 +2734,20 @@ function connectWs(forceReconnect = false) {
               const resolvedStatus = msg.status || (msg.boardState?.phase === 'ended' ? 'finished' : 'playing');
               saveActiveGameLock(activeRoomId.value, activeGameType.value, activeSceneMode.value, msg.deal || currentRoomDeal.value);
               if (msg.roomId) {
+                const resolvedGameType = (targetGame || activeGameType.value || 'yansan') as GameType;
                 const matchRoom = rooms.value.find((r) => r.id === msg.roomId);
                 if (!matchRoom) {
                   rooms.value.unshift({
                     id: msg.roomId,
-                    title: `${getSceneDisplayName(activeGameType.value, activeSceneMode.value)} · 纯真人争霸局`,
-                    gameType: activeGameType.value,
+                    title: `${getSceneDisplayName(resolvedGameType, activeSceneMode.value)} · 纯真人争霸局`,
+                    gameType: resolvedGameType,
                     status: resolvedStatus,
                     players: msg.players || [],
                     spectators: 0,
                     turnSeat: msg.deal?.starterSeat ?? 0,
                     moveCount: 0,
                     deal: msg.deal,
-                    modeLabel: `${getSceneDisplayName(activeGameType.value, activeSceneMode.value)} · 实时对决`,
+                    modeLabel: `${getSceneDisplayName(resolvedGameType, activeSceneMode.value)} · 实时对决`,
                     chat: [],
                     boardState: msg.boardState || null,
                   } as any);
@@ -2833,19 +2840,20 @@ function connectWs(forceReconnect = false) {
 
           // 注册或更新本地 rooms 数组，确保 activeRoom 计算属性指向正确的联机房间
           if (msg.roomId) {
+            const resolvedGameType = (activeGameType.value || msg.gameType || 'yansan') as GameType;
             const matchRoom = rooms.value.find((r) => r.id === msg.roomId);
             if (!matchRoom) {
               rooms.value.unshift({
                 id: msg.roomId,
-                title: `${getSceneDisplayName(activeGameType.value, activeSceneMode.value)} · 纯真人争霸局`,
-                gameType: activeGameType.value,
+                title: `${getSceneDisplayName(resolvedGameType, activeSceneMode.value)} · 纯真人争霸局`,
+                gameType: resolvedGameType,
                 status: msg.status || 'playing',
                 players: msg.players || [],
                 spectators: 0,
                 turnSeat: msg.deal?.starterSeat ?? 0,
                 moveCount: 0,
                 deal: msg.deal,
-                modeLabel: `${getSceneDisplayName(activeGameType.value, activeSceneMode.value)} · 实时对决`,
+                modeLabel: `${getSceneDisplayName(resolvedGameType, activeSceneMode.value)} · 实时对决`,
                 chat: [],
                 boardState: msg.boardState || null,
               } as any);
@@ -3407,7 +3415,11 @@ function playVoiceBroadcast(audioUrl: string, sender: string, duration = 2) {
     // 播放其他玩家语音时，立即暂停出牌语音播报，确保玩家能听清语音消息
     soundFX.startVoiceChatPlayback();
 
-    const audio = new Audio(audioUrl);
+    const audio = new Audio();
+    if (!audioUrl.startsWith('data:') && !audioUrl.startsWith('blob:')) {
+      audio.crossOrigin = 'anonymous';
+    }
+    audio.src = audioUrl;
     audio.volume = 1.0;
     activePlayingAudio = audio;
     activePlayingVoice.value = {
@@ -3499,8 +3511,9 @@ function onGameMove(payload: any) {
   }
 
   // Handle outcome
-  if (payload && payload.winner !== undefined && payload.winner !== null) {
-    const roundKey = `${activeGameType.value}_${currentRoomIdVal || 'local'}_${payload.finishedSeats?.join('-') || payload.winner}_${payload.allianceScoreResult?.summary || payload.rewardCoins || ''}`;
+  const currentGameType = activeGameType.value;
+  if (currentGameType && payload && payload.winner !== undefined && payload.winner !== null) {
+    const roundKey = `${currentGameType}_${currentRoomIdVal || 'local'}_${payload.finishedSeats?.join('-') || payload.winner}_${payload.allianceScoreResult?.summary || payload.rewardCoins || ''}`;
     const now = Date.now();
     if (lastSettledMatchKey === roundKey && now - lastSettledMatchTime < 3500) {
       console.warn('🛡️ [全局对局结算防重] 3.5秒内已处理过本局结算，防止重复结算与多次扣减积分');
@@ -3510,7 +3523,7 @@ function onGameMove(payload: any) {
     lastSettledMatchTime = now;
 
     const { isWin, isTie, scorePoints, coinsDelta, ratingDelta } =
-      calculateGameSettlement(activeGameType.value, payload);
+      calculateGameSettlement(currentGameType, payload);
 
     // 专属输赢分语音播报（仅玩家本地设备能够听到，试玩演练模式也播报给玩家提供完整局内反馈）
     soundFX.speakScoreResult(scorePoints, isWin, isTie);
@@ -3520,7 +3533,7 @@ function onGameMove(payload: any) {
       console.info('[人机试玩模式] 对局结束，模拟结算已完成（按规则不写入玩家真实积分）：', {
         simulatedCoinsDelta: coinsDelta,
         scorePoints,
-        gameType: activeGameType.value,
+        gameType: currentGameType,
       });
       return;
     }
@@ -3538,10 +3551,10 @@ function onGameMove(payload: any) {
     userProfile.rating = Math.max(1000, userProfile.rating + ratingDelta);
     userProfile.level = Math.max(1, Math.min(10, Math.floor(userProfile.rating / 500)));
 
-    if (!userProfile.stats[activeGameType.value]) {
-      userProfile.stats[activeGameType.value] = { played: 0, won: 0, highestScore: 0 };
+    if (!userProfile.stats[currentGameType]) {
+      userProfile.stats[currentGameType] = { played: 0, won: 0, highestScore: 0 };
     }
-    const stat = userProfile.stats[activeGameType.value]!;
+    const stat = userProfile.stats[currentGameType]!;
     stat.played += 1;
     if (isWin) {
       stat.won += 1;
@@ -3550,7 +3563,7 @@ function onGameMove(payload: any) {
 
     recordPointsTx(
       coinsDelta >= 0 ? 'game_win' : 'game_loss',
-      `${getGameName(activeGameType.value)}对局结算`,
+      `${getGameName(currentGameType)}对局结算`,
       coinsDelta,
       userProfile.coins,
       userProfile.phone || userProfile.id

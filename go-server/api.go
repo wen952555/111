@@ -243,6 +243,7 @@ func isTrustedOrigin(origin, reqHost string, sm *StorageManager) bool {
 func isPublicCORSEndpoint(path string) bool {
 	if path == "/api/health" ||
 		path == "/api/tts" ||
+		strings.HasPrefix(path, "/api/voice/") ||
 		path == "/api/apk/status" ||
 		path == "/api/download/apk" ||
 		path == "/api/apk/release" ||

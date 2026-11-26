@@ -374,12 +374,17 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue';
 
-const props = defineProps<{
-  wsConnected: boolean;
-  wsRtt: number;
-  packetLogs: { id: string; dir: 'IN' | 'OUT'; summary: string; ts: string }[];
+const props = withDefaults(defineProps<{
+  wsConnected?: boolean;
+  wsRtt?: number;
+  packetLogs?: { id: string; dir: 'IN' | 'OUT'; summary: string; ts: string }[];
   isModal?: boolean;
-}>();
+}>(), {
+  wsConnected: false,
+  wsRtt: 0,
+  packetLogs: () => [],
+  isModal: false,
+});
 
 defineEmits<{
   (e: 'ping'): void;
@@ -404,7 +409,8 @@ termux-wake-lock 2>/dev/null || true
 pkg update -y
 pkg install -y golang git curl jq tmux lsof tar cloudflared
 
-# 2. 按需拉取 GitHub Releases 最新前端 dist.tar.gz 并嵌入 go-server/dist
+# 2. 按需拉取 GitHub Releases 最新 dist.tar.gz，若 404 自动启用内置 prebuilt/dist-core.tar.gz + public/
+[ ! -f "dist/index.html" ] && [ -f "prebuilt/dist-core.tar.gz" ] && mkdir -p dist && tar -xzf prebuilt/dist-core.tar.gz && cp -r public/. dist/
 mkdir -p go-server/dist
 find go-server/dist -mindepth 1 ! -name '.gitkeep' -delete 2>/dev/null || true
 cp -r dist/* go-server/dist/

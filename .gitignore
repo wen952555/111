@@ -5,6 +5,7 @@ node_modules
 !/go-server/dist/.gitkeep
 dist.tar.gz
 dist-core.tar.gz
+!/prebuilt/dist-core.tar.gz
 *.apk
 apk/*.apk
 public/*.apk
