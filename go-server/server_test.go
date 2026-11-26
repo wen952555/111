@@ -160,9 +160,9 @@ func TestVoiceCORSAndSceneSwitchAutoHost(t *testing.T) {
 	}
 
 	// 2. Switching scenes while in an active room marks AutoManagedSeats and disconnects SocketID
-	c := &WSClient{
-		id:   "sock-switch-1",
-		send: make(chan []byte, 32),
+	c := &WSConn{
+		id:     "sock-switch-1",
+		sendCh: make(chan wsFrame, 32),
 	}
 	hub.clientsMu.Lock()
 	hub.clients[c.id] = c
@@ -206,10 +206,10 @@ func TestVoiceCORSAndSceneSwitchAutoHost(t *testing.T) {
 		},
 	})
 
-	hub.roomMu.RLock()
+	hub.roomMu.Lock()
 	oldSceneRoom := hub.sceneRooms[oldRoomID]
 	oldAuthRoom := hub.rooms[oldRoomID]
-	hub.roomMu.RUnlock()
+	hub.roomMu.Unlock()
 
 	if oldSceneRoom == nil || !oldSceneRoom.Players[0].IsAutoManaged || !oldSceneRoom.Players[0].IsDisconnected || oldSceneRoom.Players[0].SocketID != "" {
 		t.Fatalf("expected old sceneRoom player 0 disconnected & auto-managed with cleared socketId, got %+v", oldSceneRoom)

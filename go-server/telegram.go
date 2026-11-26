@@ -1926,9 +1926,9 @@ func (tm *TelegramManager) executeTelegramUpdate(h *Hub, body map[string]interfa
 		})
 
 	case "/rooms":
-		h.roomMu.RLock()
+		h.roomMu.Lock()
 		activeCnt := len(h.rooms)
-		h.roomMu.RUnlock()
+		h.roomMu.Unlock()
 		reply = fmt.Sprintf("🀄 *茶楼在线牌桌巡视中枢* (当前活跃房间 %d 桌):\n\n"+
 			"• 牌桌 RM-202: 经典烟三四人赛 (4人桌 · 运行中 · 底分10分)\n"+
 			"• 牌桌 RM-204: 水镜十三水 (4人桌 · 智能理牌 · 底分10分)\n"+
