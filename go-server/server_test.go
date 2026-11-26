@@ -2,12 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func withTempWorkspace(t *testing.T) string {
@@ -223,7 +225,7 @@ func TestVoiceCORSAndSceneSwitchAutoHost(t *testing.T) {
 }
 
 func TestTelegramTxtExportAndSendDocument(t *testing.T) {
-	tmp := withTempWorkspace(t)
+	_ = withTempWorkspace(t)
 	if err := os.MkdirAll("data", 0755); err != nil {
 		t.Fatalf("mkdir data: %v", err)
 	}
