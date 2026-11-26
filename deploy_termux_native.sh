@@ -384,11 +384,12 @@ if [ "$RESTART_ALL" = false ] && tmux has-session -t chess-native 2>/dev/null &&
       sleep 1
       STILL_PID=$(lsof -t -i:"$PORT" 2>/dev/null || true)
       [ -n "$STILL_PID" ] && kill -9 $STILL_PID 2>/dev/null || true
-    else
-      tmux respawn-window -k -t chess-native:server "bash \"$SCRIPT_DIR/.run_termux_server.sh\"" 2>/dev/null || true
     fi
-  else
+  fi
+  if tmux list-windows -t chess-native -F '#{window_name}' 2>/dev/null | grep -qx 'server'; then
     tmux respawn-window -k -t chess-native:server "bash \"$SCRIPT_DIR/.run_termux_server.sh\"" 2>/dev/null || true
+  else
+    tmux new-window -t chess-native -n server "bash \"$SCRIPT_DIR/.run_termux_server.sh\"" 2>/dev/null || true
   fi
 else
   if command -v lsof >/dev/null 2>&1; then
@@ -398,6 +399,21 @@ else
   tmux kill-session -t chess-native 2>/dev/null || true
   tmux new-session -d -s chess-native -n server "bash \"$SCRIPT_DIR/.run_termux_server.sh\""
   tmux new-window -t chess-native -n tunnel "bash \"$SCRIPT_DIR/.run_termux_tunnel.sh\""
+fi
+
+HEALTH_OK=false
+for _try in 1 2 3 4 5; do
+  if curl -fsS --connect-timeout 2 "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
+    HEALTH_OK=true
+    break
+  fi
+  sleep 1
+done
+if [ "$HEALTH_OK" = true ]; then
+  echo -e "${GREEN}  -> 本地 Go 服务健康检查通过 (http://127.0.0.1:${PORT}/api/health)${NC}"
+else
+  echo -e "${RED}  -> [警告] 端口 ${PORT} 尚未检测到健康响应，请查看服务端输出:${NC}"
+  tmux capture-pane -pt chess-native:server -S -15 2>/dev/null || true
 fi
 
 LAN_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7}' | head -n 1 || true)
