@@ -1,0 +1,92 @@
+name: Build Dist and Go Single-Binary
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js (Frontend Vite Build Only)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Go 1.22 (Monolithic Fullstack Server)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+          cache-dependency-path: go-server/go.mod
+
+      - name: Install Frontend Build Dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Parse Backend Tunnel URL from server_url.txt
+        run: |
+          if [ -f "server_url.txt" ]; then
+            TARGET_URL=$(grep -v '^#' server_url.txt | grep -E '^https?://' | head -n 1 | tr -d '[:space:]')
+            if [ -n "$TARGET_URL" ]; then
+              echo "Target Tunnel URL: $TARGET_URL"
+              echo "URL=$TARGET_URL" >> $GITHUB_ENV
+              echo "SERVER_URL=$TARGET_URL" >> $GITHUB_ENV
+            fi
+          fi
+
+      - name: Typecheck & Build Frontend Dist
+        run: |
+          npm run lint
+          rm -rf dist
+          npm run build
+          if [ -f "dist/app-config.json" ]; then
+            cat dist/app-config.json
+          fi
+
+      - name: Sync Dist & Run Go Tests
+        run: |
+          mkdir -p go-server/dist
+          find go-server/dist -mindepth 1 ! -name '.gitkeep' -delete 2>/dev/null || true
+          cp -r dist/* go-server/dist/
+          cd go-server
+          go test -v ./...
+
+      - name: Build Pure Go Single-Binary Artifacts
+        run: |
+          cd go-server
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o ../mingju-single-app-linux-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o ../mingju-single-app-linux-arm64 .
+          ls -lh ../mingju-single-app-linux-*
+
+      - name: Upload Dist Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-build
+          path: dist/
+
+      - name: Upload Go Single-Binary Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-single-binary
+          path: mingju-single-app-linux-*
+
+      - name: Create Release Archive
+        continue-on-error: true
+        run: tar -czf dist.tar.gz dist/
+
+      - name: Publish Release with dist.tar.gz & Go Single Binaries
+        uses: softprops/action-gh-release@v2
+        continue-on-error: true
+        with:
+          tag_name: dist-latest
+          name: "Latest Prebuilt Dist & Go Single-Binary Assets"
+          files: |
+            dist.tar.gz
+            mingju-single-app-linux-amd64
+            mingju-single-app-linux-arm64
