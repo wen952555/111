@@ -1467,15 +1467,15 @@ func handleYansanGameMove(ctx *HubContext, sender *WSConn, room *RoomState, seat
 
 	switch action {
 	case "qianggong":
-		var initHand []Card
-		if room.Deal != nil {
-			if seat >= 0 && seat < len(room.Deal.InitialSeatCards) && len(room.Deal.InitialSeatCards[seat]) > 0 {
-				initHand = room.Deal.InitialSeatCards[seat]
-			} else if room.Deal.SeatCards != nil {
-				initHand = room.Deal.SeatCards[seat]
-			}
+		if bs.Phase != "playing" {
+			sendYansanReject(ctx, sender, room, seat, "invalid_qianggong")
+			return
 		}
-		if ex.IsQiangGongActive || ex.HasPassedSeats[seat] || !hasCard(initHand, 3, "♠") || !hasCard(initHand, 14, "♠") {
+		var curHand []Card
+		if room.Deal != nil && room.Deal.SeatCards != nil {
+			curHand = room.Deal.SeatCards[seat]
+		}
+		if ex.IsQiangGongActive || ex.HasPassedSeats[seat] || len(curHand) != 13 || !hasCard(curHand, 3, "♠") || !hasCard(curHand, 14, "♠") {
 			sendYansanReject(ctx, sender, room, seat, "invalid_qianggong")
 			return
 		}
@@ -1540,6 +1540,10 @@ func handleYansanGameMove(ctx *HubContext, sender *WSConn, room *RoomState, seat
 		return
 
 	case "surrender":
+		if bs.Phase != "playing" {
+			sendYansanReject(ctx, sender, room, seat, "invalid_surrender")
+			return
+		}
 		var hand []Card
 		if room.Deal != nil && room.Deal.SeatCards != nil {
 			hand = room.Deal.SeatCards[seat]

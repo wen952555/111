@@ -754,7 +754,7 @@ func sendMahjongReject(ctx *HubContext, sender *WSConn, room *RoomState, seat in
 		"seat":       seat,
 		"event":      evt,
 		"payload":    evt,
-		"boardState": bs,
+		"boardState": sanitizeBoardStateForSeat(bs, "mahjong", seat),
 	})
 }
 
@@ -956,6 +956,8 @@ func handleMahjongGameMove(ctx *HubContext, sender *WSConn, room *RoomState, sea
 		room.Deal.RemainingWall = room.Deal.RemainingWall[1:]
 		hand = append(hand, drawn)
 		room.Deal.MahjongSeatCards[seat] = hand
+		ex.ClaimWindow = nil
+		ex.LastDiscarded = nil
 		ex.WallRemaining = len(room.Deal.RemainingWall)
 		bs.HandsCount[seat] = len(hand)
 		sCopy := seat
@@ -1380,6 +1382,7 @@ func handleMahjongGameMove(ctx *HubContext, sender *WSConn, room *RoomState, sea
 		if allPassed {
 			discId := ex.ClaimWindow.DiscardID
 			ex.ClaimWindow = nil
+			ex.LastDiscarded = nil
 			bs.ActionSeq++
 			bs.UpdatedAt = nowMs()
 			room.LastTurnTs = nowMs()
@@ -1463,6 +1466,7 @@ func tickMahjongClaimWindow(ctx *HubContext, room *RoomState, now int64) bool {
 	}
 	discId := cw.DiscardID
 	room.BoardState.ExtraState.ClaimWindow = nil
+	room.BoardState.ExtraState.LastDiscarded = nil
 	room.BoardState.ActionSeq++
 	room.BoardState.UpdatedAt = now
 	room.LastTurnTs = now

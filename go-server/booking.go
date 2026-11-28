@@ -707,9 +707,6 @@ func run0600SweepLocked(bm *BookingManager, st *ServerBookingStore, onlyUserID s
 			if onlyUserID != "" && uid != onlyUserID {
 				continue
 			}
-			if prog.SettledCycleKey == cycleKey {
-				continue
-			}
 			var eligible []*ServerMultiBookingTable
 			for _, tbl := range car.Tables {
 				sub, ok := tbl.SeatSubmissions[prog.SelectedSeat]
@@ -865,12 +862,18 @@ func run0600SweepLocked(bm *BookingManager, st *ServerBookingStore, onlyUserID s
 				})
 			}
 
+			if st.UserSettlementHistory == nil {
+				st.UserSettlementHistory = map[string][]BookingSettlementRecord{}
+			}
 			hist := append([]BookingSettlementRecord{rec}, st.UserSettlementHistory[item.userID]...)
 			if len(hist) > 60 {
 				hist = hist[:60]
 			}
 			st.UserSettlementHistory[item.userID] = hist
 
+			if st.UserUnreadSettlements == nil {
+				st.UserUnreadSettlements = map[string][]BookingSettlementRecord{}
+			}
 			unread := append([]BookingSettlementRecord{rec}, st.UserUnreadSettlements[item.userID]...)
 			if len(unread) > 20 {
 				unread = unread[:20]

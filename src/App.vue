@@ -2123,6 +2123,7 @@ function enterRoom(r: any, suppliedPasscode?: string) {
         playerName: userProfile.name,
         rating: userProfile.rating,
         passcode: suppliedPasscode || '',
+        sessionToken: userProfile.sessionToken || '',
       }));
     } catch {}
   }

@@ -749,11 +749,11 @@ function layoutSixAndHalfPairs(cards: SSSCard[]): { head: SSSCard[]; mid: SSSCar
   });
 
   const pairRanks = Object.entries(counts)
-    .filter(([_, list]) => list.length >= 2)
+    .filter(([_, list]) => list.length === 2)
     .map(([r, _]) => Number(r))
     .sort((a, b) => b - a);
 
-  if (pairRanks.length < 6) return undefined;
+  if (pairRanks.length !== 6) return undefined;
 
   // 提取6对 (按点数从大到小)
   const p1 = [counts[pairRanks[0]].pop()!, counts[pairRanks[0]].pop()!];
@@ -795,17 +795,17 @@ function layoutFivePairsOneTriplet(cards: SSSCard[]): { head: SSSCard[]; mid: SS
     counts[c.rank].push(c);
   });
 
-  const tripEntry = Object.entries(counts).find(([_, list]) => list.length >= 3);
+  const tripEntry = Object.entries(counts).find(([_, list]) => list.length === 3);
   if (!tripEntry) return undefined;
   const tripRank = Number(tripEntry[0]);
   const tripCards = [counts[tripRank].pop()!, counts[tripRank].pop()!, counts[tripRank].pop()!];
 
   const pairRanks = Object.entries(counts)
-    .filter(([_, list]) => list.length >= 2)
+    .filter(([r, list]) => Number(r) !== tripRank && list.length === 2)
     .map(([r, _]) => Number(r))
     .sort((a, b) => b - a);
 
-  if (pairRanks.length < 5) return undefined;
+  if (pairRanks.length !== 5) return undefined;
 
   const p1 = [counts[pairRanks[0]].pop()!, counts[pairRanks[0]].pop()!];
   const p2 = [counts[pairRanks[1]].pop()!, counts[pairRanks[1]].pop()!];
@@ -952,7 +952,7 @@ export function detectSpecialHand(cards: SSSCard[]): SpecialHandResult | null {
   const counts: Record<number, number> = {};
   cards.forEach((c) => (counts[c.rank] = (counts[c.rank] || 0) + 1));
   const quadRanksCount = Object.values(counts).filter((c) => c >= 4).length;
-  const pairRanksCount = Object.values(counts).filter((c) => c >= 2).length;
+  const pairRanksCount = Object.values(counts).filter((c) => c === 2).length;
 
   // 5. 三分天下 / 三铁支 (+16水)
   if (quadRanksCount >= 3) {

@@ -792,7 +792,7 @@ func detectSSSSpecialHand(cards []Card) *SSSSpecialHand {
 	// 5. 三分天下/三铁支 (16水)
 	quadCount := 0
 	for _, cnt := range byRank {
-		if cnt == 4 {
+		if cnt >= 4 {
 			quadCount++
 		}
 	}
@@ -826,25 +826,20 @@ func detectSSSSpecialHand(cards []Card) *SSSSpecialHand {
 	if allBig || allSmall {
 		return &SSSSpecialHand{Type: "all_big_small", Name: "全大 / 全小", BonusWater: 10, Desc: "清一色8以上全大或8以下全小 (+10水)"}
 	}
-	// 8. 五对三条 (8水) & 六对半 (6水)
-	pairGroups := 0
-	tripGroups := 0
+	// 8. 五对三条 (8水) & 六对半 (6水) (严格按不同点数判定，不将同点数 5~8 张拆算为多个对子)
+	distinctPairs := 0
+	hasTriplet := false
 	for _, cnt := range byRank {
-		if cnt == 2 {
-			pairGroups++
-		} else if cnt == 3 {
-			tripGroups++
-		} else if cnt == 4 {
-			pairGroups += 2
-		} else if cnt == 5 {
-			pairGroups += 1
-			tripGroups += 1
+		if cnt == 3 {
+			hasTriplet = true
+		} else if cnt == 2 {
+			distinctPairs++
 		}
 	}
-	if pairGroups == 5 && tripGroups == 1 {
+	if hasTriplet && distinctPairs == 5 {
 		return &SSSSpecialHand{Type: "five_pairs_one_triplet", Name: "五对三条", BonusWater: 8, Desc: "五副对子加一组三条 (+8水)"}
 	}
-	if pairGroups == 6 && tripGroups == 0 {
+	if distinctPairs == 6 {
 		return &SSSSpecialHand{Type: "six_and_half_pairs", Name: "六对半", BonusWater: 6, Desc: "六组对子加单牌 (+6水)"}
 	}
 	// 9. 三同花 (6水)
@@ -1532,12 +1527,12 @@ func sendSSSReject(ctx *HubContext, sender *WSConn, room *RoomState, seat int, r
 		"seat":       seat,
 		"event":      evt,
 		"payload":    evt,
-		"boardState": room.BoardState,
+		"boardState": sanitizeBoardStateForSeat(room.BoardState, "shisanshui", seat),
 	})
 }
 
 func handleShisanshuiGameMove(ctx *HubContext, sender *WSConn, room *RoomState, seat int, payloadMap map[string]interface{}) {
-	if room == nil || room.BoardState == nil {
+	if room == nil || room.BoardState == nil || room.BoardState.Phase != "playing" {
 		return
 	}
 	bs := room.BoardState
@@ -1626,7 +1621,6 @@ func handleShisanshuiGameMove(ctx *HubContext, sender *WSConn, room *RoomState, 
 	bs.MoveCount = room.MoveCount
 	bs.ActionSeq++
 	bs.UpdatedAt = nowMs()
-	room.LastTurnTs = nowMs()
 
 	submittedCount := len(bs.ShisanshuiSubmissions)
 	evt := map[string]interface{}{

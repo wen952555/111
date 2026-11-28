@@ -1116,29 +1116,36 @@ func (h *Hub) resetSceneRoomReadyLocked(roomID string) {
 	h.scheduleSnapshot()
 }
 
+func buildSanitizedRoomMap(r *RoomState, seat int) map[string]interface{} {
+	if r == nil {
+		return nil
+	}
+	return map[string]interface{}{
+		"id":          r.ID,
+		"title":       r.Title,
+		"gameType":    r.GameType,
+		"sceneMode":   r.SceneMode,
+		"maxPlayers":  r.MaxPlayers,
+		"status":      r.Status,
+		"hasPasscode": r.HasPasscode,
+		"players":     r.Players,
+		"spectators":  r.Spectators,
+		"turnSeat":    r.TurnSeat,
+		"moveCount":   r.MoveCount,
+		"roundIndex":  r.RoundIndex,
+		"modeLabel":   r.ModeLabel,
+		"chat":        r.Chat,
+		"boardState":  sanitizeBoardStateForSeat(r.BoardState, r.GameType, seat),
+	}
+}
+
 func (h *Hub) buildSanitizedRoomsListLocked() []map[string]interface{} {
 	list := make([]map[string]interface{}, 0, len(h.rooms))
 	for _, r := range h.rooms {
 		if r == nil {
 			continue
 		}
-		list = append(list, map[string]interface{}{
-			"id":          r.ID,
-			"title":       r.Title,
-			"gameType":    r.GameType,
-			"sceneMode":   r.SceneMode,
-			"maxPlayers":  r.MaxPlayers,
-			"status":      r.Status,
-			"hasPasscode": r.HasPasscode,
-			"players":     r.Players,
-			"spectators":  r.Spectators,
-			"turnSeat":    r.TurnSeat,
-			"moveCount":   r.MoveCount,
-			"roundIndex":  r.RoundIndex,
-			"modeLabel":   r.ModeLabel,
-			"chat":        r.Chat,
-			"boardState":  r.BoardState,
-		})
+		list = append(list, buildSanitizedRoomMap(r, -1))
 	}
 	return list
 }
@@ -2336,7 +2343,7 @@ func (h *Hub) handleSceneReconnect(client *WSConn, msg map[string]interface{}) {
 				break
 			}
 		}
-		if plIdx == -1 && pName != "" {
+		if plIdx == -1 && pID == "" && pName != "" {
 			for i, p := range targetRoom.Players {
 				if p.Name == pName {
 					plIdx = i
@@ -2346,17 +2353,27 @@ func (h *Hub) handleSceneReconnect(client *WSConn, msg map[string]interface{}) {
 		}
 		if plIdx >= 0 {
 			pl := &targetRoom.Players[plIdx]
-			if tok != "" {
-				invalid := false
-				h.storage.WithDBRead(func(db *DatabaseSchema) {
-					if prof := db.Profiles[pl.ID]; prof != nil && prof.SessionToken != "" && !safeTokenEqual(prof.SessionToken, tok) {
-						invalid = true
-					}
-				})
-				if invalid {
-					_ = client.WriteJSON(map[string]interface{}{"type": "scene_reconnect_ack", "failed": true, "reason": "invalid_session"})
-					return
+			invalid := false
+			h.storage.WithDBRead(func(db *DatabaseSchema) {
+				prof := db.Profiles[pl.ID]
+				if prof == nil && pl.UserID != "" {
+					prof = db.Profiles[pl.UserID]
 				}
+				if prof != nil {
+					if prof.IsBanned {
+						invalid = true
+						return
+					}
+					if prof.SessionToken != "" || prof.Password != "" {
+						if client.authenticatedUserID != prof.ID && (tok == "" || prof.SessionToken == "" || !safeTokenEqual(prof.SessionToken, tok)) {
+							invalid = true
+						}
+					}
+				}
+			})
+			if invalid {
+				_ = client.WriteJSON(map[string]interface{}{"type": "scene_reconnect_ack", "failed": true, "reason": "invalid_session"})
+				return
 			}
 			authRoom := h.rooms[targetRoom.ID]
 			isFinished := targetRoom.Status == "finished" || (authRoom != nil && authRoom.BoardState != nil && authRoom.BoardState.Phase == "ended")
@@ -2670,7 +2687,7 @@ func (h *Hub) handleSceneJoin(client *WSConn, msg map[string]interface{}) {
 			rejected = true
 			return
 		}
-		if prof.SessionToken != "" && tok != "" && client.authenticatedUserID != prof.ID {
+		if (prof.SessionToken != "" || prof.Password != "") && client.authenticatedUserID != prof.ID {
 			_ = client.WriteJSON(map[string]interface{}{
 				"type":   "scene_join_rejected",
 				"reason": "invalid_session",
@@ -3581,13 +3598,20 @@ func (h *Hub) handleRoomCreate(client *WSConn, msg map[string]interface{}) {
 		pID = fmt.Sprintf("P-%d", nowMs())
 	}
 
-	banned := false
+	rejected := false
 	h.storage.WithDBRead(func(db *DatabaseSchema) {
-		if prof := db.Profiles[pID]; prof != nil && prof.IsBanned {
-			banned = true
+		if prof := db.Profiles[pID]; prof != nil {
+			if prof.IsBanned || ((prof.SessionToken != "" || prof.Password != "") && client.authenticatedUserID != prof.ID) {
+				rejected = true
+			}
 		}
 	})
-	if banned {
+	if rejected {
+		_ = client.WriteJSON(map[string]interface{}{
+			"type":   "room_create_rejected",
+			"reason": "invalid_session",
+			"error":  "登录会话已失效，请重新登录后再建房",
+		})
 		return
 	}
 
@@ -3644,12 +3668,46 @@ func (h *Hub) handleRoomCreate(client *WSConn, msg map[string]interface{}) {
 
 	h.BroadcastJSON(map[string]interface{}{
 		"type":  "room_created",
-		"room":  newRoom,
+		"room":  buildSanitizedRoomMap(newRoom, -1),
 		"rooms": safeList,
 	})
 }
 
 func (h *Hub) handleRoomJoin(client *WSConn, msg map[string]interface{}) {
+	tok := jsonString(msg, "sessionToken")
+	rawPID := jsonString(msg, "playerId")
+	if tok != "" && rawPID != "" {
+		h.verifyWsSession(client, rawPID, tok)
+	}
+	pID := rawPID
+	if pID == "" {
+		pID = client.authenticatedUserID
+	}
+	if pID != "" {
+		rejectedReason := ""
+		rejectedErr := ""
+		h.storage.WithDBRead(func(db *DatabaseSchema) {
+			if prof := db.Profiles[pID]; prof != nil {
+				if prof.IsBanned {
+					rejectedReason = "banned"
+					rejectedErr = "该账号已被管理员封禁"
+				} else if (prof.SessionToken != "" || prof.Password != "") && client.authenticatedUserID != prof.ID {
+					rejectedReason = "invalid_session"
+					rejectedErr = "登录会话已失效，请重新登录后再入座"
+				}
+			}
+		})
+		if rejectedReason != "" {
+			_ = client.WriteJSON(map[string]interface{}{
+				"type":   "room_join_rejected",
+				"roomId": jsonString(msg, "roomId"),
+				"reason": rejectedReason,
+				"error":  rejectedErr,
+			})
+			return
+		}
+	}
+
 	roomID := jsonString(msg, "roomId")
 	h.roomMu.Lock()
 	room := h.rooms[roomID]
@@ -3671,10 +3729,6 @@ func (h *Hub) handleRoomJoin(client *WSConn, msg map[string]interface{}) {
 	if pName == "" {
 		pName = "牌友"
 	}
-	pID := jsonString(msg, "playerId")
-	if pID == "" {
-		pID = client.authenticatedUserID
-	}
 	if pID == "" {
 		pID = fmt.Sprintf("P-%d", nowMs())
 	}
@@ -3682,7 +3736,7 @@ func (h *Hub) handleRoomJoin(client *WSConn, msg map[string]interface{}) {
 
 	existingIdx := -1
 	for i, p := range room.Players {
-		if p.ID == pID || p.Name == pName {
+		if p.ID == pID || (p.ID == "" && p.Name == pName) {
 			existingIdx = i
 			break
 		}
@@ -3701,12 +3755,13 @@ func (h *Hub) handleRoomJoin(client *WSConn, msg map[string]interface{}) {
 		}
 		room.Spectators++
 	}
+	safeRoom := buildSanitizedRoomMap(room, -1)
 	safeList := h.buildSanitizedRoomsListLocked()
 	h.roomMu.Unlock()
 
 	h.BroadcastJSON(map[string]interface{}{
 		"type":  "room_updated",
-		"room":  room,
+		"room":  safeRoom,
 		"rooms": safeList,
 	})
 }
@@ -3722,12 +3777,13 @@ func (h *Hub) handleRoomLeave(_ *WSConn, msg map[string]interface{}) {
 	if room.Spectators > 0 {
 		room.Spectators--
 	}
+	safeRoom := buildSanitizedRoomMap(room, -1)
 	safeList := h.buildSanitizedRoomsListLocked()
 	h.roomMu.Unlock()
 
 	h.BroadcastJSON(map[string]interface{}{
 		"type":  "room_updated",
-		"room":  room,
+		"room":  safeRoom,
 		"rooms": safeList,
 	})
 }
@@ -3761,7 +3817,7 @@ func (h *Hub) handleRoomReconnect(client *WSConn, msg map[string]interface{}) {
 			break
 		}
 	}
-	if matchedIdx == -1 && pName != "" {
+	if matchedIdx == -1 && pID == "" && pName != "" {
 		for i, p := range room.Players {
 			if p.Name == pName {
 				matchedIdx = i
@@ -3773,17 +3829,27 @@ func (h *Hub) handleRoomReconnect(client *WSConn, msg map[string]interface{}) {
 	seat := -1
 	if matchedIdx >= 0 {
 		matched := &room.Players[matchedIdx]
-		if tok != "" {
-			invalid := false
-			h.storage.WithDBRead(func(db *DatabaseSchema) {
-				if prof := db.Profiles[matched.ID]; prof != nil && prof.SessionToken != "" && !safeTokenEqual(prof.SessionToken, tok) {
-					invalid = true
-				}
-			})
-			if invalid {
-				_ = client.WriteJSON(map[string]interface{}{"type": "reconnect_ack", "failed": true, "reason": "invalid_session"})
-				return
+		invalid := false
+		h.storage.WithDBRead(func(db *DatabaseSchema) {
+			prof := db.Profiles[matched.ID]
+			if prof == nil && matched.UserID != "" {
+				prof = db.Profiles[matched.UserID]
 			}
+			if prof != nil {
+				if prof.IsBanned {
+					invalid = true
+					return
+				}
+				if prof.SessionToken != "" || prof.Password != "" {
+					if client.authenticatedUserID != prof.ID && (tok == "" || prof.SessionToken == "" || !safeTokenEqual(prof.SessionToken, tok)) {
+						invalid = true
+					}
+				}
+			}
+		})
+		if invalid {
+			_ = client.WriteJSON(map[string]interface{}{"type": "reconnect_ack", "failed": true, "reason": "invalid_session"})
+			return
 		}
 		matched.SocketID = client.id
 		matched.IsDisconnected = false
@@ -3792,26 +3858,11 @@ func (h *Hub) handleRoomReconnect(client *WSConn, msg map[string]interface{}) {
 		seat = matched.Seat
 	}
 
+	roomPayload := buildSanitizedRoomMap(room, seat)
+	roomPayload["deal"] = sanitizeDealForSeat(room.Deal, seat)
 	_ = client.WriteJSON(map[string]interface{}{
-		"type": "reconnect_ack",
-		"room": map[string]interface{}{
-			"id":          room.ID,
-			"title":       room.Title,
-			"gameType":    room.GameType,
-			"sceneMode":   room.SceneMode,
-			"maxPlayers":  room.MaxPlayers,
-			"status":      room.Status,
-			"hasPasscode": room.HasPasscode,
-			"players":     room.Players,
-			"spectators":  room.Spectators,
-			"turnSeat":    room.TurnSeat,
-			"moveCount":   room.MoveCount,
-			"roundIndex":  room.RoundIndex,
-			"modeLabel":   room.ModeLabel,
-			"chat":        room.Chat,
-			"boardState":  room.BoardState,
-			"deal":        sanitizeDealForSeat(room.Deal, seat),
-		},
+		"type":       "reconnect_ack",
+		"room":       roomPayload,
 		"boardState": sanitizeBoardStateForSeat(room.BoardState, room.GameType, seat),
 		"serverTs":   nowMs(),
 	})

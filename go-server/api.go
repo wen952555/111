@@ -296,7 +296,7 @@ func bookingUserFromRequest(r *http.Request, h *Hub, fallbackID string) (userID,
 			resolvedName = authUser.Name
 			resolvedAvatar = authUser.Avatar
 		} else if fallbackID != "" {
-			if prof := db.Profiles[fallbackID]; prof != nil && prof.Password != "" {
+			if prof := db.Profiles[fallbackID]; prof != nil && (prof.Password != "" || prof.SessionToken != "") {
 				hasPwd = true
 			}
 		}
@@ -1506,8 +1506,8 @@ func setupRoutes(h *Hub, tm *TelegramManager) http.Handler {
 				respBody = map[string]interface{}{"success": true, "valid": false, "sessionExpired": true, "error": "该账号手机号授权已被管理员移出白名单，账号已注销"}
 				return true
 			}
-			if user.SessionToken != "" && !safeTokenEqual(user.SessionToken, sessToken) {
-				respBody = map[string]interface{}{"success": true, "valid": false, "sessionExpired": true, "error": "您的账号已在另一台设备登录，当前会话已失效"}
+			if (user.SessionToken != "" || user.Password != "") && (sessToken == "" || user.SessionToken == "" || !safeTokenEqual(user.SessionToken, sessToken)) {
+				respBody = map[string]interface{}{"success": true, "valid": false, "sessionExpired": true, "error": "您的账号已在另一台设备登录或会话已失效，当前会话已失效"}
 				return false
 			}
 			respBody = map[string]interface{}{
@@ -2097,6 +2097,7 @@ func setupRoutes(h *Hub, tm *TelegramManager) http.Handler {
 				"timestamp": time.Now().In(shanghaiZone).Format("15:04"),
 			},
 		})
+		h.BroadcastJSON(map[string]interface{}{"type": "all_users_coins_updated", "timestamp": nowMs()})
 		h.broadcastTeahousePlayers()
 		sendJSON(w, http.StatusOK, map[string]interface{}{"success": true, "affectedCount": affected, "amount": num})
 	}))

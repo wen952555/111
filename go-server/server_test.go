@@ -409,3 +409,431 @@ func TestTelegramWebhookDirectMultipartTxtFallback(t *testing.T) {
 	}
 }
 
+func makeTestCard(id string, rank int, suit string) Card {
+	return Card{
+		ID:      id,
+		Rank:    rank,
+		Suit:    suit,
+		Label:   fmt.Sprintf("%d", rank),
+		SuitVal: 1,
+		IsRed:   suit == "♥" || suit == "♦",
+	}
+}
+
+func TestBooking0600GraceAfterPartialCarriageSettlement(t *testing.T) {
+	withTempWorkspace(t)
+	sm := newStorageManager()
+	_ = sm.WithDBWrite(func(db *DatabaseSchema) bool {
+		db.Profiles["u-bk-1"] = &UserProfile{ID: "u-bk-1", Name: "预约测试", Phone: "13800138999", Coins: 5000, Rating: 1500, Level: 3}
+		return true
+	})
+	bm := newBookingManager(sm)
+	cycleKey, cutoffMs, _ := getLatest0600CycleCutoff(time.Now().In(shanghaiZone))
+
+	car := &ServerMultiBookingCarriage{
+		CarriageID:     "four-booking-c1-g1",
+		CarriageNumber: 1,
+		GroupIndex:     1,
+		SceneMode:      "four-booking",
+		SeatOccupants: map[string]*BookingSeatOccupant{
+			"东": {Seat: "东", PlayerID: "u-bk-1", PlayerName: "预约测试"},
+		},
+		PlayerProgress: map[string]*ServerPlayerCarriageProgress{
+			"u-bk-1": {
+				PlayerID:        "u-bk-1",
+				SelectedSeat:    "东",
+				SettledCycleKey: cycleKey, // Simulate carriage already settled earlier in the same 06:00 cycle
+			},
+		},
+		Tables: []*ServerMultiBookingTable{
+			{
+				TableIndex: 1,
+				SeatCards: map[string][]Card{
+					"东": createTest13Cards(0),
+					"南": createTest13Cards(13),
+					"西": createTest13Cards(26),
+					"北": createTest13Cards(39),
+				},
+				SeatSubmissions: map[string]ServerTableSeatSubmission{
+					"东": {
+						PlayerID:        "u-bk-1",
+						PlayerName:      "预约测试",
+						PlayerSeat:      "东",
+						SubmittedAt:     cutoffMs - 10000,
+						SettledCycleKey: cycleKey, // Table 1 already settled
+						PlayerHand:      BookingSubmittedHand{Front: createTest13Cards(0)[:3], Mid: createTest13Cards(0)[3:8], Back: createTest13Cards(0)[8:13]},
+					},
+				},
+			},
+			{
+				TableIndex: 2,
+				SeatCards: map[string][]Card{
+					"东": createTest13Cards(0),
+					"南": createTest13Cards(13),
+					"西": createTest13Cards(26),
+					"北": createTest13Cards(39),
+				},
+				SeatSubmissions: map[string]ServerTableSeatSubmission{
+					"东": {
+						PlayerID:          "u-bk-1",
+						PlayerName:        "预约测试",
+						PlayerSeat:        "东",
+						SubmittedAt:       cutoffMs + 15000,
+						GraceFor0600Cycle: cycleKey, // Submitted in 60s grace window
+						PlayerHand:        BookingSubmittedHand{Front: createTest13Cards(0)[:3], Mid: createTest13Cards(0)[3:8], Back: createTest13Cards(0)[8:13]},
+					},
+				},
+			},
+		},
+	}
+
+	st := &ServerBookingStore{
+		Carriages:             map[string]*ServerMultiBookingCarriage{car.CarriageID: car},
+		UserSettlementHistory: map[string][]BookingSettlementRecord{},
+		UserCurrentCarriage:   map[string]int{},
+		UserCurrentCarriageID: map[string]string{},
+		PredealtPool:          map[string][]PredealtCarriageUnit{},
+	}
+
+	notifs := run0600SweepLocked(bm, st, "", "u-bk-1")
+	if len(notifs) != 1 || notifs[0].Record.SettledTablesCount != 1 {
+		t.Fatalf("expected Table 2 grace submission to settle independently (count=1), got %+v", notifs)
+	}
+	if car.Tables[1].SeatSubmissions["东"].SettledCycleKey != cycleKey {
+		t.Fatalf("expected Table 2 SettledCycleKey=%q, got %q", cycleKey, car.Tables[1].SeatSubmissions["东"].SettledCycleKey)
+	}
+}
+
+func createTest13Cards(offset int) []Card {
+	suits := []string{"♠", "♥", "♣", "♦"}
+	out := make([]Card, 13)
+	for i := 0; i < 13; i++ {
+		idx := offset + i
+		rank := (idx % 13) + 2
+		suit := suits[(idx/13)%4]
+		out[i] = makeTestCard(fmt.Sprintf("c-%d-%d", offset, i), rank, suit)
+	}
+	return out
+}
+
+func TestYansanQianggongMidHandRejection(t *testing.T) {
+	withTempWorkspace(t)
+	sm := newStorageManager()
+	bm := newBookingManager(sm)
+	hub := newHub(sm, bm)
+
+	c := &WSConn{id: "sock-ys-1", sendCh: make(chan wsFrame, 16)}
+	init0 := append([]Card{makeTestCard("s3", 3, "♠"), makeTestCard("sA", 14, "♠")}, createTest13Cards(0)[:11]...)
+	// Current hand only has 12 cards (seat 0 already played a card)
+	cur0 := append([]Card{}, init0[1:]...)
+	cur0 = append([]Card{makeTestCard("s3", 3, "♠"), makeTestCard("sA", 14, "♠")}, init0[2:12]...) // 12 cards
+
+	bs := createDefaultBoardState("ROOM-YS-1", "yansan")
+	bs.Phase = "playing"
+	bs.HandsCount = []int{12, 13, 13, 13}
+	room := &RoomState{
+		ID:         "ROOM-YS-1",
+		GameType:   "yansan",
+		Status:     "playing",
+		BoardState: bs,
+		Deal: &RoomDeal{
+			StarterSeat:      1,
+			InitialSeatCards: [][]Card{init0, createTest13Cards(13), createTest13Cards(26), createTest13Cards(39)},
+			SeatCards: map[int][]Card{
+				0: cur0,
+				1: createTest13Cards(13),
+				2: createTest13Cards(26),
+				3: createTest13Cards(39),
+			},
+		},
+	}
+
+	hub.roomMu.Lock()
+	handleYansanGameMove(hub.ctx, c, room, 0, "qianggong", nil, map[string]interface{}{"action": "qianggong", "seat": 0})
+	hub.roomMu.Unlock()
+
+	if bs.ExtraState.IsQiangGongActive {
+		t.Fatalf("expected mid-hand qianggong after playing a card to be rejected")
+	}
+	if bs.HandsCount[0] != 12 {
+		t.Fatalf("expected HandsCount[0] to remain 12, got %d", bs.HandsCount[0])
+	}
+}
+
+func TestMahjongDrawClearsStaleDiscard(t *testing.T) {
+	withTempWorkspace(t)
+	sm := newStorageManager()
+	bm := newBookingManager(sm)
+	hub := newHub(sm, bm)
+
+	c1 := &WSConn{id: "sock-mj-1", sendCh: make(chan wsFrame, 16)}
+	c2 := &WSConn{id: "sock-mj-2", sendCh: make(chan wsFrame, 16)}
+
+	discSeat := 0
+	discTile := MahjongTile{ID: "wan-5-0", Type: "wan", Value: 5, Text: "五万", DiscardBy: &discSeat}
+	bs := createDefaultBoardState("ROOM-MJ-1", "mahjong")
+	bs.Phase = "playing"
+	bs.TurnSeat = 1
+	bs.HandsCount = []int{13, 13, 13, 13}
+	bs.ExtraState.LastDiscarded = &discTile
+	bs.ExtraState.MahjongDiscards = []MahjongTile{discTile}
+
+	s1Hand := make([]MahjongTile, 13)
+	s2Hand := make([]MahjongTile, 13)
+	for i := 0; i < 13; i++ {
+		s1Hand[i] = MahjongTile{ID: fmt.Sprintf("tiao-%d-0", (i%9)+1), Type: "tiao", Value: (i % 9) + 1, Text: "条"}
+		s2Hand[i] = MahjongTile{ID: fmt.Sprintf("tong-%d-0", (i%9)+1), Type: "tong", Value: (i % 9) + 1, Text: "筒"}
+	}
+	s2Hand[0] = MahjongTile{ID: "wan-5-1", Type: "wan", Value: 5, Text: "五万"}
+	s2Hand[1] = MahjongTile{ID: "wan-5-2", Type: "wan", Value: 5, Text: "五万"}
+
+	room := &RoomState{
+		ID:         "ROOM-MJ-1",
+		GameType:   "mahjong",
+		Status:     "playing",
+		TurnSeat:   1,
+		BoardState: bs,
+		Deal: &RoomDeal{
+			MahjongSeatCards: map[int][]MahjongTile{0: make([]MahjongTile, 13), 1: s1Hand, 2: s2Hand, 3: make([]MahjongTile, 13)},
+			RemainingWall:    []MahjongTile{{ID: "wan-9-0", Type: "wan", Value: 9, Text: "九万"}},
+		},
+	}
+
+	hub.roomMu.Lock()
+	handleMahjongGameMove(hub.ctx, c1, room, 1, "draw", map[string]interface{}{"action": "draw", "seat": 1})
+	if bs.ExtraState.LastDiscarded != nil || bs.ExtraState.ClaimWindow != nil {
+		hub.roomMu.Unlock()
+		t.Fatalf("expected draw to clear LastDiscarded and ClaimWindow")
+	}
+	handleMahjongGameMove(hub.ctx, c2, room, 2, "peng", map[string]interface{}{
+		"action": "peng",
+		"seat":   2,
+		"tile":   map[string]interface{}{"id": "wan-5-0", "type": "wan", "value": 5, "text": "五万"},
+	})
+	hub.roomMu.Unlock()
+
+	if len(room.Deal.MahjongSeatCards[1]) != 14 {
+		t.Fatalf("expected seat 1 hand to stay at 14 after stale peng rejection, got %d", len(room.Deal.MahjongSeatCards[1]))
+	}
+}
+
+func TestShisanshuiTwoDeckSpecialHandsAndTimer(t *testing.T) {
+	// 1. three_quads with 5-of-a-kind + two 4-of-a-kind
+	hQuads := []Card{
+		makeTestCard("q1", 14, "♠"), makeTestCard("q2", 14, "♥"), makeTestCard("q3", 14, "♣"), makeTestCard("q4", 14, "♦"), makeTestCard("q5", 14, "♠"),
+		makeTestCard("k1", 13, "♠"), makeTestCard("k2", 13, "♥"), makeTestCard("k3", 13, "♣"), makeTestCard("k4", 13, "♦"),
+		makeTestCard("n1", 9, "♠"), makeTestCard("n2", 9, "♥"), makeTestCard("n3", 9, "♣"), makeTestCard("n4", 9, "♦"),
+	}
+	if sp := detectSSSSpecialHand(hQuads); sp == nil || sp.Type != "three_quads" {
+		t.Fatalf("expected three_quads for 5+4+4 hand, got %+v", sp)
+	}
+
+	// 2. 6-8 of same rank in 8-player mode must NOT trigger special hands; must split into 3-5-5
+	hSeven := []Card{
+		makeTestCard("a1", 10, "♠"), makeTestCard("a2", 10, "♥"), makeTestCard("a3", 10, "♣"), makeTestCard("a4", 10, "♦"),
+		makeTestCard("a5", 10, "♠"), makeTestCard("a6", 10, "♥"), makeTestCard("a7", 10, "♣"),
+		makeTestCard("b1", 6, "♠"), makeTestCard("b2", 6, "♥"),
+		makeTestCard("c1", 4, "♠"), makeTestCard("c2", 4, "♥"),
+		makeTestCard("d1", 2, "♠"), makeTestCard("d2", 2, "♥"),
+	}
+	if sp := detectSSSSpecialHand(hSeven); sp != nil {
+		t.Fatalf("expected nil special hand for 7+2+2+2 hand (must split 3-5-5), got %+v", sp)
+	}
+	laySeven := autoArrangeThirteen(hSeven)
+	if laySeven.SpecialHand != nil || len(laySeven.Head) != 3 || len(laySeven.Mid) != 5 || len(laySeven.Tail) != 5 || isFoulHand(laySeven.Head, laySeven.Mid, laySeven.Tail) {
+		t.Fatalf("expected valid non-foul 3-5-5 layout for 7-of-a-kind hand, got %+v", laySeven)
+	}
+
+	hSix := []Card{
+		makeTestCard("a1", 12, "♠"), makeTestCard("a2", 12, "♥"), makeTestCard("a3", 12, "♣"), makeTestCard("a4", 12, "♦"),
+		makeTestCard("a5", 12, "♠"), makeTestCard("a6", 12, "♥"),
+		makeTestCard("b1", 7, "♠"), makeTestCard("b2", 7, "♥"),
+		makeTestCard("c1", 5, "♠"), makeTestCard("c2", 5, "♥"),
+		makeTestCard("d1", 3, "♠"), makeTestCard("d2", 3, "♥"),
+		makeTestCard("s1", 2, "♣"),
+	}
+	if sp := detectSSSSpecialHand(hSix); sp != nil {
+		t.Fatalf("expected nil special hand for 6+2+2+2+1 hand (must split 3-5-5), got %+v", sp)
+	}
+	laySix := autoArrangeThirteen(hSix)
+	if laySix.SpecialHand != nil || len(laySix.Head) != 3 || len(laySix.Mid) != 5 || len(laySix.Tail) != 5 || isFoulHand(laySix.Head, laySix.Mid, laySix.Tail) {
+		t.Fatalf("expected valid non-foul 3-5-5 layout for 6-of-a-kind hand, got %+v", laySix)
+	}
+
+	hEight := []Card{
+		makeTestCard("e1", 9, "♠"), makeTestCard("e2", 9, "♥"), makeTestCard("e3", 9, "♣"), makeTestCard("e4", 9, "♦"),
+		makeTestCard("e5", 9, "♠"), makeTestCard("e6", 9, "♥"), makeTestCard("e7", 9, "♣"), makeTestCard("e8", 9, "♦"),
+		makeTestCard("f1", 5, "♠"), makeTestCard("f2", 5, "♥"), makeTestCard("f3", 5, "♣"),
+		makeTestCard("g1", 3, "♠"), makeTestCard("g2", 2, "♦"),
+	}
+	if sp := detectSSSSpecialHand(hEight); sp != nil {
+		t.Fatalf("expected nil special hand for 8-of-a-kind hand (must split 3-5-5), got %+v", sp)
+	}
+	layEight := autoArrangeThirteen(hEight)
+	if layEight.SpecialHand != nil || len(layEight.Head) != 3 || len(layEight.Mid) != 5 || len(layEight.Tail) != 5 || isFoulHand(layEight.Head, layEight.Mid, layEight.Tail) {
+		t.Fatalf("expected valid non-foul 3-5-5 layout for 8-of-a-kind hand, got %+v", layEight)
+	}
+	prepEight := prepareSSSPlayer(0, "p0", ShisanshuiSubmission{
+		Seat:  0,
+		Tiers: &SSSTiers{Head: layEight.Head, Mid: layEight.Mid, Tail: layEight.Tail},
+	})
+	prepOther := prepareSSSPlayer(1, "p1", ShisanshuiSubmission{
+		Seat: 1,
+		Tiers: &SSSTiers{
+			Head: []Card{makeTestCard("o1", 7, "♠"), makeTestCard("o2", 4, "♥"), makeTestCard("o3", 2, "♣")},
+			Mid:  []Card{makeTestCard("o4", 11, "♠"), makeTestCard("o5", 11, "♦"), makeTestCard("o6", 8, "♥"), makeTestCard("o7", 6, "♣"), makeTestCard("o8", 3, "♦")},
+			Tail: []Card{makeTestCard("o9", 14, "♠"), makeTestCard("o10", 14, "♥"), makeTestCard("o11", 13, "♣"), makeTestCard("o12", 13, "♦"), makeTestCard("o13", 10, "♠")},
+		},
+	})
+	if prepEight.isSpecial || prepEight.isFoul {
+		t.Fatalf("expected 8-of-a-kind 3-5-5 submission not to be special or foul")
+	}
+	netW, _, _, _ := compareTwoSSSPlayers(prepEight, prepOther)
+	if netW <= 0 {
+		t.Fatalf("expected 8-of-a-kind split into 3-5-5 tiers to score positively against normal hand, got %d", netW)
+	}
+
+	// 3. Valid distinct five_pairs_one_triplet (3+2+2+2+2+2) and six_and_half_pairs (2+2+2+2+2+2+1) still work
+	hValidFiveOne := []Card{
+		makeTestCard("a1", 10, "♠"), makeTestCard("a2", 10, "♥"), makeTestCard("a3", 10, "♣"),
+		makeTestCard("b1", 8, "♠"), makeTestCard("b2", 8, "♥"),
+		makeTestCard("c1", 6, "♠"), makeTestCard("c2", 6, "♥"),
+		makeTestCard("d1", 4, "♠"), makeTestCard("d2", 4, "♥"),
+		makeTestCard("e1", 3, "♠"), makeTestCard("e2", 3, "♥"),
+		makeTestCard("f1", 2, "♠"), makeTestCard("f2", 2, "♥"),
+	}
+	if sp := detectSSSSpecialHand(hValidFiveOne); sp == nil || sp.Type != "five_pairs_one_triplet" {
+		t.Fatalf("expected five_pairs_one_triplet for 3+2+2+2+2+2 hand, got %+v", sp)
+	}
+	hValidSixHalf := []Card{
+		makeTestCard("a1", 12, "♠"), makeTestCard("a2", 12, "♥"),
+		makeTestCard("b1", 9, "♠"), makeTestCard("b2", 9, "♥"),
+		makeTestCard("c1", 7, "♠"), makeTestCard("c2", 7, "♥"),
+		makeTestCard("d1", 5, "♠"), makeTestCard("d2", 5, "♥"),
+		makeTestCard("e1", 4, "♠"), makeTestCard("e2", 4, "♥"),
+		makeTestCard("f1", 3, "♠"), makeTestCard("f2", 3, "♥"),
+		makeTestCard("s1", 2, "♣"),
+	}
+	if sp := detectSSSSpecialHand(hValidSixHalf); sp == nil || sp.Type != "six_and_half_pairs" {
+		t.Fatalf("expected six_and_half_pairs for 2+2+2+2+2+2+1 hand, got %+v", sp)
+	}
+
+	// 4. Partial submission must not reset LastTurnTs
+	withTempWorkspace(t)
+	sm := newStorageManager()
+	bm := newBookingManager(sm)
+	hub := newHub(sm, bm)
+	hand0 := createTest13Cards(0)
+	bs := createDefaultBoardState("ROOM-SSS-1", "shisanshui")
+	bs.Phase = "playing"
+	initialTurnTs := int64(1000000)
+	room := &RoomState{
+		ID:         "ROOM-SSS-1",
+		GameType:   "shisanshui",
+		MaxPlayers: 4,
+		Status:     "playing",
+		LastTurnTs: initialTurnTs,
+		BoardState: bs,
+		Deal:       &RoomDeal{SeatCards: map[int][]Card{0: hand0, 1: createTest13Cards(13), 2: createTest13Cards(26), 3: createTest13Cards(39)}},
+	}
+	hub.roomMu.Lock()
+	handleShisanshuiGameMove(hub.ctx, nil, room, 0, map[string]interface{}{
+		"rawTiers": map[string]interface{}{
+			"front": hand0[:3],
+			"mid":   hand0[3:8],
+			"back":  hand0[8:13],
+		},
+	})
+	hub.roomMu.Unlock()
+	if room.LastTurnTs != initialTurnTs {
+		t.Fatalf("expected partial shisanshui submission not to reset LastTurnTs, got %d vs %d", room.LastTurnTs, initialTurnTs)
+	}
+}
+
+func TestWsSessionAuthAndRoomSanitization(t *testing.T) {
+	withTempWorkspace(t)
+	sm := newStorageManager()
+	_ = sm.WithDBWrite(func(db *DatabaseSchema) bool {
+		db.Profiles["u-auth-1"] = &UserProfile{
+			ID:           "u-auth-1",
+			Name:         "认证玩家",
+			Phone:        "13800138111",
+			Password:     hashPasswordGo("123456"),
+			SessionToken: "tok-secret-xyz",
+			Coins:        5000,
+			Rating:       1800,
+		}
+		db.AuthorizedPhones = []string{"13800138111"}
+		return true
+	})
+	bm := newBookingManager(sm)
+	hub := newHub(sm, bm)
+	tm := newTelegramManager()
+	handler := setupRoutes(hub, tm)
+
+	// 1. check-session with empty sessionToken for passworded user must fail
+	csReq := httptest.NewRequest(http.MethodPost, "/api/auth/check-session", strings.NewReader(`{"userId":"u-auth-1","sessionToken":""}`))
+	csReq.Header.Set("Content-Type", "application/json")
+	csRec := httptest.NewRecorder()
+	handler.ServeHTTP(csRec, csReq)
+	var csResp map[string]interface{}
+	if err := json.Unmarshal(csRec.Body.Bytes(), &csResp); err != nil {
+		t.Fatalf("decode check-session: %v", err)
+	}
+	if valid, _ := csResp["valid"].(bool); valid {
+		t.Fatalf("expected empty sessionToken to fail check-session, got %v", csResp)
+	}
+
+	// 2. scene_join without valid sessionToken targeting registered user must be rejected
+	c := &WSConn{id: "sock-impersonate", sendCh: make(chan wsFrame, 16)}
+	hub.handleSceneJoin(c, map[string]interface{}{
+		"gameType":  "yansan",
+		"sceneMode": "yansan-5-10",
+		"player": map[string]interface{}{
+			"id":   "u-auth-1",
+			"name": "认证玩家",
+		},
+	})
+	select {
+	case f := <-c.sendCh:
+		var msg map[string]interface{}
+		_ = json.Unmarshal(f.data, &msg)
+		if msg["type"] != "scene_join_rejected" || msg["reason"] != "invalid_session" {
+			t.Fatalf("expected scene_join_rejected invalid_session, got %v", msg)
+		}
+	default:
+		t.Fatalf("expected rejection frame on unauthenticated scene_join")
+	}
+
+	// 3. buildSanitizedRoomsListLocked must mask ShisanshuiSubmissions tiers
+	bs := createDefaultBoardState("ROOM-MASK-1", "shisanshui")
+	bs.Phase = "playing"
+	bs.ShisanshuiSubmissions["0"] = ShisanshuiSubmission{
+		Seat: 0,
+		Tiers: &SSSTiers{
+			Head: createTest13Cards(0)[:3],
+			Mid:  createTest13Cards(0)[3:8],
+			Tail: createTest13Cards(0)[8:13],
+		},
+	}
+	hub.roomMu.Lock()
+	hub.rooms["ROOM-MASK-1"] = &RoomState{ID: "ROOM-MASK-1", GameType: "shisanshui", Status: "playing", BoardState: bs}
+	safeRooms := hub.buildSanitizedRoomsListLocked()
+	hub.roomMu.Unlock()
+
+	var maskRoom map[string]interface{}
+	for _, sr := range safeRooms {
+		if sr["id"] == "ROOM-MASK-1" {
+			maskRoom = sr
+			break
+		}
+	}
+	if maskRoom == nil {
+		t.Fatalf("expected ROOM-MASK-1 in sanitized list, got %d rooms", len(safeRooms))
+	}
+	sanBS, ok := maskRoom["boardState"].(*AuthoritativeBoardState)
+	if !ok || sanBS == nil || !sanBS.ShisanshuiSubmissions["0"].Hidden || sanBS.ShisanshuiSubmissions["0"].Tiers != nil {
+		t.Fatalf("expected ShisanshuiSubmissions[0] to be masked in lobby list, got %+v", maskRoom["boardState"])
+	}
+}
+
