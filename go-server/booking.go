@@ -408,6 +408,34 @@ func createCarriageEntity(st *ServerBookingStore, sceneMode string, carriageNumb
 	return car
 }
 
+func isBookingCarriageStarted(car *ServerMultiBookingCarriage) bool {
+	if car == nil {
+		return false
+	}
+	for _, tbl := range car.Tables {
+		if tbl != nil && len(tbl.SeatSubmissions) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isBookingCarriageCompletedAll(car *ServerMultiBookingCarriage) bool {
+	if car == nil || len(car.SeatOccupants) == 0 {
+		return false
+	}
+	for _, occ := range car.SeatOccupants {
+		if occ == nil || occ.PlayerID == "" {
+			continue
+		}
+		prog := car.PlayerProgress[occ.PlayerID]
+		if prog == nil || !prog.IsCompleted {
+			return false
+		}
+	}
+	return true
+}
+
 func getOrAssignCarriageForUser(st *ServerBookingStore, sceneMode, userID string, requestedCarriageID string, requestedNum int, createFresh bool) *ServerMultiBookingCarriage {
 	uKey := bookingUserModeKey(userID, sceneMode)
 	if requestedCarriageID != "" && !createFresh {
@@ -446,7 +474,6 @@ func getOrAssignCarriageForUser(st *ServerBookingStore, sceneMode, userID string
 	}
 
 	seats := getBookingSeats(sceneMode)
-	// Find non-full cohort at targetNum (preferably not full, and without user if createFresh)
 	var candidates []*ServerMultiBookingCarriage
 	for _, c := range st.Carriages {
 		if c != nil && c.SceneMode == sceneMode && c.CarriageNumber == targetNum {
@@ -468,10 +495,20 @@ func getOrAssignCarriageForUser(st *ServerBookingStore, sceneMode, userID string
 			}
 		}
 		if len(c.SeatOccupants) < len(seats) {
-			st.UserCurrentCarriage[uKey] = c.CarriageNumber
-			st.UserCurrentCarriageID[uKey] = c.CarriageID
-			return c
+			if sceneMode == "eight-booking" || !isBookingCarriageStarted(c) {
+				st.UserCurrentCarriage[uKey] = c.CarriageNumber
+				st.UserCurrentCarriageID[uKey] = c.CarriageID
+				return c
+			}
 		}
+	}
+
+	// Do not silently spill over into a parallel group when an active carriage at targetNum is already full or started.
+	if !createFresh && len(candidates) > 0 {
+		lastCar := candidates[len(candidates)-1]
+		st.UserCurrentCarriage[uKey] = lastCar.CarriageNumber
+		st.UserCurrentCarriageID[uKey] = lastCar.CarriageID
+		return lastCar
 	}
 
 	car := createCarriageEntity(st, sceneMode, targetNum, maxGroup+1)
@@ -942,6 +979,31 @@ func (bm *BookingManager) SelectSeat(sceneMode, userID, playerName, avatar, seat
 		return map[string]interface{}{"ok": false, "error": coinErr}
 	}
 
+	alreadySeatedInCar := false
+	for _, occ := range car.SeatOccupants {
+		if occ != nil && occ.PlayerID == userID {
+			alreadySeatedInCar = true
+			break
+		}
+	}
+	maxSeats := len(getBookingSeats(sceneMode))
+	if !alreadySeatedInCar {
+		if len(car.SeatOccupants) >= maxSeats {
+			return map[string]interface{}{
+				"ok":       false,
+				"error":    "当前房间已满员（人数已达上限），无法继续入座！",
+				"carriage": projectCarriageForUser(car, userID, false),
+			}
+		}
+		if sceneMode != "eight-booking" && isBookingCarriageStarted(car) {
+			return map[string]interface{}{
+				"ok":       false,
+				"error":    "四人预约场对局已开始，无法中途入座，请等待本局结束或选择其他分场！",
+				"carriage": projectCarriageForUser(car, userID, false),
+			}
+		}
+	}
+
 	if occ, taken := car.SeatOccupants[seat]; taken && occ.PlayerID != userID {
 		return map[string]interface{}{
 			"ok":       false,
@@ -1281,6 +1343,103 @@ func (bm *BookingManager) AckSettlements(userID string) {
 	bm.saveStoreLocked(st)
 }
 
+func (bm *BookingManager) GetActiveBookingRoomStats() map[string]*SceneWaitingStat {
+	out := map[string]*SceneWaitingStat{}
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+	st := bm.loadStoreLocked()
+
+	for _, mode := range []string{"four-booking", "eight-booking"} {
+		maxP := len(getBookingSeats(mode))
+		isEight := mode == "eight-booking"
+
+		var activeCar *ServerMultiBookingCarriage
+		for _, car := range st.Carriages {
+			if car == nil || car.SceneMode != mode || len(car.SeatOccupants) == 0 {
+				continue
+			}
+			if isBookingCarriageCompletedAll(car) {
+				continue
+			}
+			if activeCar == nil ||
+				car.CarriageNumber > activeCar.CarriageNumber ||
+				(car.CarriageNumber == activeCar.CarriageNumber && car.GroupIndex > activeCar.GroupIndex) {
+				activeCar = car
+			}
+		}
+		if activeCar == nil {
+			continue
+		}
+
+		occs := make([]*BookingSeatOccupant, 0, len(activeCar.SeatOccupants))
+		for _, occ := range activeCar.SeatOccupants {
+			if occ != nil && occ.PlayerID != "" {
+				occs = append(occs, occ)
+			}
+		}
+		sort.Slice(occs, func(i, j int) bool {
+			return occs[i].SelectedAt < occs[j].SelectedAt
+		})
+
+		players := make([]SceneWaitingPlayerSummary, 0, len(occs))
+		for _, occ := range occs {
+			av := occ.Avatar
+			if av == "" {
+				av = "👑"
+			}
+			nm := occ.PlayerName
+			if nm == "" {
+				nm = "牌友"
+			}
+			players = append(players, SceneWaitingPlayerSummary{
+				ID:     occ.PlayerID,
+				Name:   nm,
+				Avatar: av,
+			})
+		}
+
+		occCount := len(players)
+		started := isBookingCarriageStarted(activeCar)
+		isFull := occCount >= maxP
+		stat := &SceneWaitingStat{
+			GameType:       "shisanshui",
+			SceneMode:      mode,
+			MaxPlayers:     maxP,
+			TotalInScene:   occCount,
+			WaitingPlayers: []SceneWaitingPlayerSummary{},
+		}
+		if isEight {
+			stat.IsInGame = started
+			stat.IsJoinable = !isFull
+			if started {
+				stat.PlayingCount = occCount
+				stat.ActiveTablesCount = 1
+				if !isFull {
+					stat.WaitingCount = occCount
+					stat.WaitingPlayers = players
+				}
+			} else {
+				stat.WaitingCount = occCount
+				stat.WaitingPlayers = players
+			}
+		} else {
+			stat.IsInGame = started || isFull
+			stat.IsJoinable = !started && !isFull
+			if stat.IsInGame {
+				stat.PlayingCount = occCount
+				stat.ActiveTablesCount = 1
+				stat.WaitingCount = 0
+				stat.WaitingPlayers = []SceneWaitingPlayerSummary{}
+			} else {
+				stat.WaitingCount = occCount
+				stat.WaitingPlayers = players
+			}
+		}
+		out[mode] = stat
+	}
+	return out
+}
+
 func handleBookingWsMessage(ctx *HubContext, conn *WSConn, rawMap map[string]interface{}) bool {
 	msgType, _ := rawMap["type"].(string)
 	if !strings.HasPrefix(msgType, "booking_") {
@@ -1392,6 +1551,9 @@ func handleBookingWsMessage(ctx *HubContext, conn *WSConn, rawMap map[string]int
 			"carriageNumber": res["carriageNumber"],
 			"seatOccupants":  res["rawSeatOccupants"],
 		})
+		if ctx.hub != nil {
+			go ctx.hub.broadcastPresenceAndPlayers()
+		}
 		return true
 
 	case "booking_pick_table":
@@ -1462,6 +1624,9 @@ func handleBookingWsMessage(ctx *HubContext, conn *WSConn, rawMap map[string]int
 			"seat":           res["seat"],
 			"seatOccupants":  res["seatOccupants"],
 		})
+		if ctx.hub != nil {
+			go ctx.hub.broadcastPresenceAndPlayers()
+		}
 		return true
 
 	case "booking_advance_carriage":
@@ -1482,6 +1647,9 @@ func handleBookingWsMessage(ctx *HubContext, conn *WSConn, rawMap map[string]int
 				"carriageNumber": rel["carriageNumber"],
 				"seatOccupants":  rel["seatOccupants"],
 			})
+		}
+		if ctx.hub != nil {
+			go ctx.hub.broadcastPresenceAndPlayers()
 		}
 		return true
 

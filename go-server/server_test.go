@@ -837,3 +837,66 @@ func TestWsSessionAuthAndRoomSanitization(t *testing.T) {
 	}
 }
 
+func TestRoomCapacityAndMidGameJoinProtection(t *testing.T) {
+	sm := newStorageManager()
+	bm := newBookingManager(sm)
+	hub := newHub(sm, bm)
+	_ = sm.WithDBWrite(func(db *DatabaseSchema) bool {
+		db.Profiles["p-1"] = &UserProfile{ID: "p-1", Name: "P1", Coins: 5000, SessionToken: "tok-1"}
+		db.Profiles["p-2"] = &UserProfile{ID: "p-2", Name: "P2", Coins: 5000, SessionToken: "tok-2"}
+		db.Profiles["p-3"] = &UserProfile{ID: "p-3", Name: "P3", Coins: 5000, SessionToken: "tok-3"}
+		db.Profiles["p-4"] = &UserProfile{ID: "p-4", Name: "P4", Coins: 5000, SessionToken: "tok-4"}
+		db.Profiles["p-5"] = &UserProfile{ID: "p-5", Name: "P5", Coins: 5000, SessionToken: "tok-5"}
+		db.Profiles["p-9"] = &UserProfile{ID: "p-9", Name: "P9", Coins: 5000, SessionToken: "tok-9"}
+		return true
+	})
+
+	rMahjong := &SceneWaitingRoom{
+		ID:        "MJ-1",
+		GameType:  "mahjong",
+		SceneMode: "standard-6",
+		MaxPlayers: 4,
+		Status:    "playing",
+		Players: []ScenePlayer{
+			{ID: "p-1", Name: "P1", Seat: 0},
+			{ID: "p-2", Name: "P2", Seat: 1},
+			{ID: "p-3", Name: "P3", Seat: 2},
+			{ID: "p-4", Name: "P4", Seat: 3},
+		},
+	}
+	hub.roomMu.Lock()
+	hub.sceneRooms["MJ-1"] = rMahjong
+	stats := hub.getSceneWaitingStats()
+	hub.roomMu.Unlock()
+
+	stMJ := stats["standard-6"]
+	if stMJ == nil || !stMJ.IsInGame || stMJ.IsJoinable || stMJ.WaitingCount != 0 {
+		t.Fatalf("expected standard-6 stats to show in-game and not joinable, got %+v", stMJ)
+	}
+
+	r8 := &SceneWaitingRoom{
+		ID:        "SSS-8",
+		GameType:  "shisanshui",
+		SceneMode: "eight-realtime",
+		MaxPlayers: 8,
+		Status:    "playing",
+		Players: []ScenePlayer{
+			{ID: "p-1", Name: "P1", Seat: 0},
+			{ID: "p-2", Name: "P2", Seat: 1},
+			{ID: "p-3", Name: "P3", Seat: 2},
+			{ID: "p-4", Name: "P4", Seat: 3},
+			{ID: "p-5", Name: "P5", Seat: 4},
+			{ID: "p-9", Name: "P9", Seat: 5},
+		},
+	}
+	hub.roomMu.Lock()
+	hub.sceneRooms["SSS-8"] = r8
+	stats8 := hub.getSceneWaitingStats()
+	hub.roomMu.Unlock()
+
+	st8 := stats8["eight-realtime"]
+	if st8 == nil || !st8.IsJoinable || st8.WaitingCount != 6 {
+		t.Fatalf("expected eight-realtime with 6/8 players to be joinable, got %+v", st8)
+	}
+}
+

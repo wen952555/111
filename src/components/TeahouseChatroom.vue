@@ -1227,12 +1227,10 @@ const activeSceneCount = computed(() => {
 });
 
 function formatSceneSeatDisplay(count: number, maxP: number = 4): string {
-  if (count <= 0) return `0 / ${maxP} 等候中`;
-  if (count < maxP) return `${count} / ${maxP} 等候中`;
-  if (count === maxP) return `${maxP} / ${maxP} 满桌竞技`;
-  const waitingInTable = ((count - 1) % maxP) + 1;
-  const tableNo = Math.floor((count - 1) / maxP) + 1;
-  return `${count}人在场 (第${tableNo}桌 ${waitingInTable}/${maxP})`;
+  const clamped = Math.min(maxP, Math.max(0, count));
+  if (clamped <= 0) return `0 / ${maxP} 等候中`;
+  if (clamped < maxP) return `${clamped} / ${maxP} 等候中`;
+  return `${maxP} / ${maxP} 满桌竞技`;
 }
 
 // Filtered chat messages based on active channel
@@ -1290,24 +1288,28 @@ const allSceneListWithStats = computed(() => {
 
   return ALL_SCENE_DEFINITIONS.map((s) => {
     const st = statsMap[s.mode];
-    const playersInThisScene = onlineList.filter((p: any) => p.sceneMode === s.mode && p.isOnline !== false);
+    const isEightSSS = s.gameType === 'shisanshui' && s.mode.includes('eight');
+    const rawCount = st && typeof st.totalInScene === 'number' ? st.totalInScene : (props.sceneCounts[s.mode] || 0);
+    const count = Math.min(s.max, Math.max(0, rawCount));
+    const isInGame = Boolean(st?.isInGame);
+    const isJoinable = st ? Boolean(st.isJoinable) : count < s.max;
 
-    let count = 0;
-    let scenePlayers: any[] = [];
-    if (st && typeof st.totalInScene === 'number') {
-      count = st.totalInScene;
-      if (Array.isArray(st.waitingPlayers) && st.waitingPlayers.length > 0) {
-        scenePlayers = st.waitingPlayers;
-      } else {
-        scenePlayers = playersInThisScene;
-      }
+    let isHiddenInList = false;
+    if (isEightSSS) {
+      isHiddenInList = count >= s.max || !isJoinable;
     } else {
-      count = Math.max(props.sceneCounts[s.mode] || 0, playersInThisScene.length);
+      isHiddenInList = isInGame || count >= s.max || !isJoinable;
+    }
+
+    let playersInThisScene = onlineList.filter((p: any) => p.sceneMode === s.mode && p.isOnline !== false);
+    let scenePlayers: any[] = [];
+    if (st && Array.isArray(st.waitingPlayers) && st.waitingPlayers.length > 0) {
+      scenePlayers = st.waitingPlayers;
+    } else {
       scenePlayers = playersInThisScene;
     }
 
     if (props.activeSceneMode === s.mode) {
-      count = Math.max(count, activeTableCount.value);
       if (currentPlayers.value.length > 0) {
         scenePlayers = currentPlayers.value;
       } else if (props.waitingPlayers && props.waitingPlayers.length > 0) {
@@ -1320,6 +1322,9 @@ const allSceneListWithStats = computed(() => {
     if (count >= s.max) {
       statusText = '已满席';
       statusBadgeClass = 'bg-red-500/15 text-red-800 border-red-300';
+    } else if (isInGame) {
+      statusText = '对局中';
+      statusBadgeClass = 'bg-amber-500/15 text-amber-900 border-amber-300';
     } else if (count > 0) {
       statusText = `差 ${s.max - count} 人`;
       statusBadgeClass = 'bg-amber-500/15 text-amber-900 border-amber-300';
@@ -1331,20 +1336,21 @@ const allSceneListWithStats = computed(() => {
       players: scenePlayers,
       statusText,
       statusBadgeClass,
+      isHiddenInList,
+      isInGame,
     };
   });
 });
 
 const activeScenesCount = computed(() => {
   return allSceneListWithStats.value.filter(
-    (s) => s.count > 0 || s.players.length > 0 || (props.activeSceneMode && s.mode === props.activeSceneMode)
+    (s) => !s.isHiddenInList || (props.activeSceneMode && s.mode === props.activeSceneMode)
   ).length;
 });
 
 const displayedSceneList = computed(() => {
-  // 聊天室场景实时人数只显示有玩家在的场景（或当前玩家自身所在场景）
   let list = allSceneListWithStats.value.filter(
-    (s) => s.count > 0 || s.players.length > 0 || (props.activeSceneMode && s.mode === props.activeSceneMode)
+    (s) => !s.isHiddenInList || (props.activeSceneMode && s.mode === props.activeSceneMode)
   );
 
   if (sceneCategoryTab.value !== 'all') {

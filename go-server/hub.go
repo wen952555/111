@@ -1114,6 +1114,7 @@ func (h *Hub) resetSceneRoomReadyLocked(roomID string) {
 		})
 	}
 	h.scheduleSnapshot()
+	go h.broadcastPresenceAndPlayers()
 }
 
 func buildSanitizedRoomMap(r *RoomState, seat int) map[string]interface{} {
@@ -1203,34 +1204,93 @@ func (h *Hub) buildAuthoritativeSeatMap() map[string]struct{ gameType, sceneMode
 	return seatMap
 }
 
+func isEightPlayerShisanshui(gameType, sceneMode string, maxP int) bool {
+	if gameType != "shisanshui" {
+		return false
+	}
+	return maxP == 8 || strings.Contains(sceneMode, "eight")
+}
+
+func resolveSceneMaxPlayers(gameType, sceneMode string, maxP int) int {
+	if isEightPlayerShisanshui(gameType, sceneMode, maxP) {
+		return 8
+	}
+	return 4
+}
+
+func buildSceneWaitingSummaries(players []ScenePlayer, limit int) []SceneWaitingPlayerSummary {
+	out := make([]SceneWaitingPlayerSummary, 0, len(players))
+	seen := map[string]bool{}
+	for _, p := range players {
+		if isBotLikePlayer(p) {
+			continue
+		}
+		key := p.OriginalID
+		if key == "" {
+			key = p.ID
+		}
+		if key == "" {
+			key = p.Name
+		}
+		if key != "" {
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+		}
+		av := p.Avatar
+		if av == "" {
+			av = "👑"
+		}
+		nm := p.Name
+		if nm == "" {
+			nm = "牌友"
+		}
+		out = append(out, SceneWaitingPlayerSummary{
+			ID:     p.ID,
+			Name:   nm,
+			Avatar: av,
+			Coins:  p.Coins,
+		})
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
 func (h *Hub) getSceneWaitingStats() map[string]*SceneWaitingStat {
 	stats := map[string]*SceneWaitingStat{}
+	bestWaitingRoom := map[string]*SceneWaitingRoom{}
+	openPlaying8Room := map[string]*SceneWaitingRoom{}
 	seenInScene := map[string]map[string]bool{}
-	seenWaiting := map[string]map[string]bool{}
 
 	h.roomMu.Lock()
-	defer h.roomMu.Unlock()
-
 	for _, room := range h.sceneRooms {
 		if room == nil || room.SceneMode == "" {
 			continue
 		}
 		mode := room.SceneMode
+		maxP := resolveSceneMaxPlayers(room.GameType, mode, room.MaxPlayers)
+		humans := filterHumanPlayers(room.Players)
+		if len(humans) == 0 {
+			continue
+		}
 		st, ok := stats[mode]
 		if !ok {
 			st = &SceneWaitingStat{
 				GameType:       room.GameType,
 				SceneMode:      mode,
+				MaxPlayers:     maxP,
 				WaitingPlayers: []SceneWaitingPlayerSummary{},
 			}
 			stats[mode] = st
 			seenInScene[mode] = map[string]bool{}
-			seenWaiting[mode] = map[string]bool{}
 		}
-		humans := filterHumanPlayers(room.Players)
-		if len(humans) == 0 {
-			continue
+		if maxP > st.MaxPlayers {
+			st.MaxPlayers = maxP
 		}
+
 		for _, p := range humans {
 			key := p.OriginalID
 			if key == "" {
@@ -1243,46 +1303,74 @@ func (h *Hub) getSceneWaitingStats() map[string]*SceneWaitingStat {
 				seenInScene[mode][key] = true
 			}
 		}
+
 		if room.Status == "waiting" {
-			if len(humans) > st.WaitingCount {
-				st.WaitingCount = len(humans)
+			curBest := bestWaitingRoom[mode]
+			curLen := 0
+			if curBest != nil {
+				curLen = len(filterHumanPlayers(curBest.Players))
 			}
-			for _, p := range humans {
-				key := p.OriginalID
-				if key == "" {
-					key = p.ID
-				}
-				if key == "" {
-					key = p.Name
-				}
-				if key != "" && !seenWaiting[mode][key] {
-					seenWaiting[mode][key] = true
-					avatar := p.Avatar
-					if avatar == "" {
-						avatar = "👑"
-					}
-					name := p.Name
-					if name == "" {
-						name = "牌友"
-					}
-					st.WaitingPlayers = append(st.WaitingPlayers, SceneWaitingPlayerSummary{
-						ID:     p.ID,
-						Name:   name,
-						Avatar: avatar,
-						Coins:  p.Coins,
-					})
-				}
+			if curBest == nil || len(humans) > curLen {
+				bestWaitingRoom[mode] = room
 			}
 		} else {
+			st.IsInGame = true
 			if room.Status == "starting" || room.Status == "playing" {
 				st.ActiveTablesCount++
 			}
 			st.PlayingCount += len(humans)
+			if isEightPlayerShisanshui(room.GameType, mode, maxP) && room.Status == "playing" && len(humans) < maxP {
+				cur8 := openPlaying8Room[mode]
+				if cur8 == nil || len(humans) > len(filterHumanPlayers(cur8.Players)) {
+					openPlaying8Room[mode] = room
+				}
+			}
 		}
 	}
+
 	for mode, st := range stats {
-		st.TotalInScene = len(seenInScene[mode])
+		isEight := isEightPlayerShisanshui(st.GameType, mode, st.MaxPlayers)
+		if st.IsInGame {
+			if isEight && openPlaying8Room[mode] != nil {
+				r8 := openPlaying8Room[mode]
+				summaries := buildSceneWaitingSummaries(r8.Players, st.MaxPlayers)
+				st.WaitingCount = len(summaries)
+				st.WaitingPlayers = summaries
+				st.IsJoinable = st.WaitingCount < st.MaxPlayers
+				st.TotalInScene = st.WaitingCount
+			} else if !isEight {
+				st.IsJoinable = false
+				st.WaitingCount = 0
+				st.WaitingPlayers = []SceneWaitingPlayerSummary{}
+				st.TotalInScene = st.PlayingCount
+			} else {
+				// 8-player full or finished
+				st.IsJoinable = false
+				st.WaitingCount = 0
+				st.WaitingPlayers = []SceneWaitingPlayerSummary{}
+				st.TotalInScene = len(seenInScene[mode])
+			}
+		} else if wr := bestWaitingRoom[mode]; wr != nil {
+			summaries := buildSceneWaitingSummaries(wr.Players, st.MaxPlayers)
+			st.WaitingCount = len(summaries)
+			st.WaitingPlayers = summaries
+			st.IsJoinable = st.WaitingCount < st.MaxPlayers
+			st.TotalInScene = st.WaitingCount
+		} else {
+			st.TotalInScene = len(seenInScene[mode])
+		}
 	}
+	h.roomMu.Unlock()
+
+	if h.booking != nil {
+		bStats := h.booking.GetActiveBookingRoomStats()
+		for mode, bst := range bStats {
+			if bst != nil {
+				stats[mode] = bst
+			}
+		}
+	}
+
 	return stats
 }
 
@@ -1852,9 +1940,11 @@ func (h *Hub) startRoomGameIfFullLocked(room *SceneWaitingRoom) bool {
 			h.scheduleSnapshot()
 		}
 		h.roomMu.Unlock()
+		h.broadcastPresenceAndPlayers()
 	})
 
 	h.scheduleSnapshot()
+	go h.broadcastPresenceAndPlayers()
 	return true
 }
 
@@ -2612,14 +2702,7 @@ func (h *Hub) handleSceneJoin(client *WSConn, msg map[string]interface{}) {
 	if sName == "" {
 		sName = "经典场"
 	}
-	maxP := jsonInt(msg, "maxPlayers", 0)
-	if maxP <= 0 {
-		if gType == "shisanshui" && strings.Contains(sMode, "eight") {
-			maxP = 8
-		} else {
-			maxP = 4
-		}
-	}
+	maxP := resolveSceneMaxPlayers(gType, sMode, jsonInt(msg, "maxPlayers", 0))
 
 	p := ScenePlayer{
 		ID:     fmt.Sprintf("P-%d-%s", nowMs(), randomHex(2)),
@@ -2858,11 +2941,14 @@ func (h *Hub) handleSceneJoin(client *WSConn, msg map[string]interface{}) {
 		}
 	}
 
+	isEightSSS := isEightPlayerShisanshui(gType, sMode, maxP)
+
 	var room *SceneWaitingRoom
+	// 1. Check if this socket or player ID is already seated in an active room of this scene
 	for _, r := range h.sceneRooms {
 		if r.GameType == gType && r.SceneMode == sMode && (r.Status == "waiting" || r.Status == "starting" || r.Status == "playing") {
 			for _, pl := range r.Players {
-				if pl.SocketID == client.id {
+				if pl.SocketID == client.id || (p.ID != "" && (pl.ID == p.ID || pl.OriginalID == p.ID || pl.UserID == p.ID)) {
 					room = r
 					break
 				}
@@ -2880,25 +2966,103 @@ func (h *Hub) handleSceneJoin(client *WSConn, msg map[string]interface{}) {
 	}
 	h.clientsMu.RUnlock()
 
-	if room == nil && p.ID != "" {
+	if room == nil {
+		// Inspect existing rooms in this (gameType, sceneMode) strictly enforcing capacity & started-game limits
+		var openWaiting *SceneWaitingRoom
+		var openPlaying8 *SceneWaitingRoom
+		hasInGameBlocking := false
+		hasFullBlocking := false
+
 		for _, r := range h.sceneRooms {
-			if r.GameType == gType && r.SceneMode == sMode && r.Status == "waiting" && len(r.Players) < r.MaxPlayers {
-				for _, pl := range r.Players {
-					if pl.ID == p.ID && !isSocketOpen(pl.SocketID) {
-						room = r
-						break
+			if r == nil || r.GameType != gType || r.SceneMode != sMode {
+				continue
+			}
+			r.Players = filterHumanPlayers(r.Players)
+			rMax := resolveSceneMaxPlayers(r.GameType, r.SceneMode, r.MaxPlayers)
+			r.MaxPlayers = rMax
+
+			if r.Status == "waiting" {
+				if len(r.Players) < rMax {
+					if openWaiting == nil || len(r.Players) > len(openWaiting.Players) {
+						openWaiting = r
 					}
+				} else {
+					hasFullBlocking = true
 				}
-				if room != nil {
-					break
+			} else if r.Status == "starting" || r.Status == "playing" || r.Status == "finished" {
+				if isEightSSS && r.Status == "playing" && len(r.Players) < rMax {
+					if openPlaying8 == nil || len(r.Players) > len(openPlaying8.Players) {
+						openPlaying8 = r
+					}
+				} else {
+					hasInGameBlocking = true
+					if len(r.Players) >= rMax {
+						hasFullBlocking = true
+					}
 				}
 			}
 		}
+
+		if isEightSSS {
+			if openWaiting != nil {
+				room = openWaiting
+			} else if openPlaying8 != nil {
+				room = openPlaying8
+			} else if hasInGameBlocking || hasFullBlocking {
+				h.roomMu.Unlock()
+				h.clientsMu.Lock()
+				if info := h.presence[client.id]; info != nil {
+					info.GameType = "lobby"
+					info.SceneMode = ""
+					info.LastSeen = nowMs()
+				}
+				h.clientsMu.Unlock()
+				rejReason := "room_full"
+				rejText := "十三水八人场当前已满 8 人，无法继续加入，请等待本局结束或选择其他分场！"
+				if hasInGameBlocking && !hasFullBlocking {
+					rejReason = "game_in_progress"
+					rejText = "当前牌桌正在结算或开局中，请稍候再入座！"
+				}
+				_ = client.WriteJSON(map[string]interface{}{
+					"type":     "scene_join_rejected",
+					"reason":   rejReason,
+					"gameType": gType,
+					"sceneMode": sMode,
+					"text":     rejText,
+				})
+				h.broadcastPresenceAndPlayers()
+				return
+			}
+		} else {
+			if hasInGameBlocking || hasFullBlocking {
+				h.roomMu.Unlock()
+				h.clientsMu.Lock()
+				if info := h.presence[client.id]; info != nil {
+					info.GameType = "lobby"
+					info.SceneMode = ""
+					info.LastSeen = nowMs()
+				}
+				h.clientsMu.Unlock()
+				rejReason := "room_full"
+				rejText := fmt.Sprintf("当前分场已满员 (%d/%d)，无法继续加入，请等待本局结束或选择其他分场！", maxP, maxP)
+				if hasInGameBlocking {
+					rejReason = "game_in_progress"
+					rejText = "当前分场对局已开始，请等待本局结束或选择其他分场！"
+				}
+				_ = client.WriteJSON(map[string]interface{}{
+					"type":      "scene_join_rejected",
+					"reason":    rejReason,
+					"gameType":  gType,
+					"sceneMode": sMode,
+					"text":      rejText,
+				})
+				h.broadcastPresenceAndPlayers()
+				return
+			}
+			room = openWaiting
+		}
 	}
 
-	if room == nil {
-		room = pickBestWaitingRoomLocked(h.sceneRooms, gType, sMode)
-	}
 	if room == nil {
 		id := fmt.Sprintf("SCENE-%s-%s-%s", gType, sMode, randomHex(4))
 		room = &SceneWaitingRoom{
@@ -2914,6 +3078,7 @@ func (h *Hub) handleSceneJoin(client *WSConn, msg map[string]interface{}) {
 		h.sceneRooms[id] = room
 	}
 
+	room.MaxPlayers = resolveSceneMaxPlayers(room.GameType, room.SceneMode, room.MaxPlayers)
 	room.Players = filterHumanPlayers(room.Players)
 
 	existingIdx := -1
@@ -2925,50 +3090,84 @@ func (h *Hub) handleSceneJoin(client *WSConn, msg map[string]interface{}) {
 	}
 	if existingIdx == -1 && p.ID != "" {
 		for i, pl := range room.Players {
-			if pl.ID == p.ID {
-				if isSocketOpen(pl.SocketID) {
-					if pl.OriginalID != "" {
-						p.OriginalID = pl.OriginalID
-					} else {
-						p.OriginalID = pl.ID
-					}
-					if pl.OriginalName != "" {
-						p.OriginalName = pl.OriginalName
-					} else {
-						p.OriginalName = pl.Name
-					}
-					p.ID = p.ID + "_tab_" + client.id
-					p.Name = fmt.Sprintf("%s #%d", p.Name, len(room.Players)+1)
-				} else {
-					existingIdx = i
-				}
+			if pl.ID == p.ID || pl.OriginalID == p.ID || pl.UserID == p.ID {
+				// Reuse the player's existing seat rather than creating duplicate _tab_ seats
+				existingIdx = i
 				break
 			}
 		}
 	}
 
-	if existingIdx == -1 && (len(room.Players) >= room.MaxPlayers || room.Status == "playing" || room.Status == "starting" || room.Status == "finished") {
-		newID := fmt.Sprintf("SCENE-%s-%s-%s", gType, sMode, randomHex(4))
-		room = &SceneWaitingRoom{
-			ID:         newID,
-			GameType:   gType,
-			SceneMode:  sMode,
-			SceneName:  sName,
-			MaxPlayers: maxP,
-			Players:    []ScenePlayer{},
-			Status:     "waiting",
-			CreatedAt:  nowMs(),
+	if existingIdx == -1 {
+		if len(room.Players) >= room.MaxPlayers {
+			h.roomMu.Unlock()
+			h.clientsMu.Lock()
+			if info := h.presence[client.id]; info != nil {
+				info.GameType = "lobby"
+				info.SceneMode = ""
+				info.LastSeen = nowMs()
+			}
+			h.clientsMu.Unlock()
+			_ = client.WriteJSON(map[string]interface{}{
+				"type":      "scene_join_rejected",
+				"reason":    "room_full",
+				"gameType":  gType,
+				"sceneMode": sMode,
+				"text":      fmt.Sprintf("当前分场已满员 (%d/%d)，无法继续加入！", room.MaxPlayers, room.MaxPlayers),
+			})
+			h.broadcastPresenceAndPlayers()
+			return
 		}
-		h.sceneRooms[newID] = room
-		existingIdx = -1
+		if room.Status != "waiting" && !(isEightSSS && room.Status == "playing" && len(room.Players) < room.MaxPlayers) {
+			h.roomMu.Unlock()
+			h.clientsMu.Lock()
+			if info := h.presence[client.id]; info != nil {
+				info.GameType = "lobby"
+				info.SceneMode = ""
+				info.LastSeen = nowMs()
+			}
+			h.clientsMu.Unlock()
+			_ = client.WriteJSON(map[string]interface{}{
+				"type":      "scene_join_rejected",
+				"reason":    "game_in_progress",
+				"gameType":  gType,
+				"sceneMode": sMode,
+				"text":      "当前分场对局已开始，请等待本局结束或选择其他分场！",
+			})
+			h.broadcastPresenceAndPlayers()
+			return
+		}
 	}
+
+	_ = isSocketOpen
 
 	if existingIdx != -1 {
 		p.Seat = room.Players[existingIdx].Seat
+		p.ID = room.Players[existingIdx].ID
+		if room.Players[existingIdx].OriginalID != "" {
+			p.OriginalID = room.Players[existingIdx].OriginalID
+		}
 		p.SocketID = client.id
-		p.IsReady = true
+		p.IsDisconnected = false
+		if room.Status == "waiting" {
+			p.IsReady = true
+		} else {
+			p.IsReady = room.Players[existingIdx].IsReady
+			p.IsAutoManaged = false
+		}
 		room.Players[existingIdx] = p
-	} else if len(room.Players) < room.MaxPlayers {
+		if authRoom := h.rooms[room.ID]; authRoom != nil {
+			for i := range authRoom.Players {
+				if authRoom.Players[i].Seat == p.Seat || authRoom.Players[i].ID == p.ID {
+					authRoom.Players[i] = p
+					break
+				}
+			}
+			if authRoom.BoardState != nil && authRoom.BoardState.AutoManagedSeats != nil {
+				delete(authRoom.BoardState.AutoManagedSeats, p.Seat)
+			}
+		}
+	} else {
 		usedSeats := map[int]bool{}
 		for _, pl := range room.Players {
 			usedSeats[pl.Seat] = true
@@ -2979,8 +3178,16 @@ func (h *Hub) handleSceneJoin(client *WSConn, msg map[string]interface{}) {
 		}
 		p.Seat = freeSeat
 		p.SocketID = client.id
-		p.IsReady = true
+		p.IsReady = room.Status == "waiting"
 		room.Players = append(room.Players, p)
+		if room.Status == "playing" {
+			if authRoom := h.rooms[room.ID]; authRoom != nil {
+				authRoom.Players = append(authRoom.Players, p)
+				if authRoom.BoardState != nil && authRoom.BoardState.AutoManagedSeats != nil {
+					delete(authRoom.BoardState.AutoManagedSeats, p.Seat)
+				}
+			}
+		}
 	}
 
 	client.sceneRoomID = room.ID
@@ -3006,6 +3213,69 @@ func (h *Hub) handleSceneJoin(client *WSConn, msg map[string]interface{}) {
 	}
 	info.LastSeen = nowMs()
 	h.clientsMu.Unlock()
+
+	if room.Status == "playing" && isEightSSS {
+		// Joining an active 8-player Shisanshui table (< 8 players)
+		authRoom := h.rooms[room.ID]
+		var bs *AuthoritativeBoardState
+		if authRoom != nil {
+			bs = authRoom.BoardState
+		}
+		ack := map[string]interface{}{
+			"type":             "scene_join_ack",
+			"roomId":           room.ID,
+			"gameType":         room.GameType,
+			"sceneMode":        room.SceneMode,
+			"player":           p,
+			"assignedPlayerId": p.ID,
+			"assignedSeat":     p.Seat,
+			"players":          room.Players,
+			"maxPlayers":       room.MaxPlayers,
+			"status":           room.Status,
+			"boardState":       sanitizeBoardStateForSeat(bs, room.GameType, p.Seat),
+		}
+		if room.Deal != nil {
+			ack["deal"] = sanitizeDealForSeat(room.Deal, p.Seat)
+		}
+		_ = client.WriteJSON(ack)
+
+		_ = client.WriteJSON(map[string]interface{}{
+			"type":             "scene_room_started",
+			"roomId":           room.ID,
+			"gameType":         room.GameType,
+			"sceneMode":        room.SceneMode,
+			"players":          room.Players,
+			"maxPlayers":       room.MaxPlayers,
+			"deal":             sanitizeDealForSeat(room.Deal, p.Seat),
+			"boardState":       sanitizeBoardStateForSeat(bs, room.GameType, p.Seat),
+			"status":           "playing",
+			"assignedSeat":     p.Seat,
+			"assignedPlayerId": p.ID,
+			"lockGameLaunch":   true,
+			"timestamp":        nowMs(),
+		})
+
+		targetRef := authRoom
+		if targetRef == nil {
+			targetRef = &RoomState{ID: room.ID, Players: room.Players}
+		}
+		h.sendSanitizedToRoomLocked(targetRef, func(rSeat int, _ ScenePlayer) interface{} {
+			return map[string]interface{}{
+				"type":       "scene_room_update",
+				"roomId":     room.ID,
+				"gameType":   room.GameType,
+				"sceneMode":  room.SceneMode,
+				"players":    room.Players,
+				"maxPlayers": room.MaxPlayers,
+				"status":     room.Status,
+				"boardState": sanitizeBoardStateForSeat(bs, room.GameType, rSeat),
+			}
+		})
+		h.scheduleSnapshot()
+		h.roomMu.Unlock()
+		h.broadcastPresenceAndPlayers()
+		return
+	}
 
 	isFullStarted := h.startRoomGameIfFullLocked(room)
 
@@ -3639,11 +3909,16 @@ func (h *Hub) handleRoomCreate(client *WSConn, msg map[string]interface{}) {
 		passNote = "（已设私密口令）"
 	}
 
+	sMode := jsonString(msg, "sceneMode")
+	maxP := resolveSceneMaxPlayers(gType, sMode, jsonInt(msg, "maxPlayers", 0))
+
 	newRoom := &RoomState{
 		ID:          id,
 		Title:       title,
 		GameType:    gType,
-		Status:      "playing",
+		SceneMode:   sMode,
+		MaxPlayers:  maxP,
+		Status:      "waiting",
 		HasPasscode: cleanPass != "",
 		Passcode:    cleanPass,
 		Players:     []ScenePlayer{{ID: pID, Name: pName, Rating: 1900, Seat: 0, SocketID: client.id}},
@@ -3713,6 +3988,12 @@ func (h *Hub) handleRoomJoin(client *WSConn, msg map[string]interface{}) {
 	room := h.rooms[roomID]
 	if room == nil {
 		h.roomMu.Unlock()
+		_ = client.WriteJSON(map[string]interface{}{
+			"type":   "room_join_rejected",
+			"roomId": roomID,
+			"reason": "room_not_found",
+			"error":  "目标房间不存在或已解散",
+		})
 		return
 	}
 	if room.Passcode != "" && strings.TrimSpace(jsonString(msg, "passcode")) != room.Passcode {
@@ -3734,31 +4015,74 @@ func (h *Hub) handleRoomJoin(client *WSConn, msg map[string]interface{}) {
 	}
 	rating := jsonInt(msg, "rating", 1900)
 
+	maxP := resolveSceneMaxPlayers(room.GameType, room.SceneMode, room.MaxPlayers)
+	room.MaxPlayers = maxP
+	isEightSSS := isEightPlayerShisanshui(room.GameType, room.SceneMode, maxP)
+	humans := filterHumanPlayers(room.Players)
+
 	existingIdx := -1
 	for i, p := range room.Players {
-		if p.ID == pID || (p.ID == "" && p.Name == pName) {
+		if p.ID == pID || (p.OriginalID != "" && p.OriginalID == pID) || (p.ID == "" && p.Name == pName) {
 			existingIdx = i
 			break
 		}
 	}
-	if existingIdx == -1 && len(room.Players) < 4 {
+
+	if existingIdx == -1 {
+		isEnded := room.Status == "finished" || (room.BoardState != nil && room.BoardState.Phase == "ended")
+		isInGame := room.Status == "starting" || room.Status == "playing" || isEnded
+		if isInGame && !(isEightSSS && room.Status == "playing" && len(humans) < maxP) {
+			h.roomMu.Unlock()
+			_ = client.WriteJSON(map[string]interface{}{
+				"type":   "room_join_rejected",
+				"roomId": roomID,
+				"reason": "game_in_progress",
+				"error":  "该房间对局已开始，无法中途加入！",
+			})
+			return
+		}
+		if len(humans) >= maxP {
+			h.roomMu.Unlock()
+			_ = client.WriteJSON(map[string]interface{}{
+				"type":   "room_join_rejected",
+				"roomId": roomID,
+				"reason": "room_full",
+				"error":  fmt.Sprintf("该房间已满员 (%d/%d)，无法继续加入！", len(humans), maxP),
+			})
+			return
+		}
+		usedSeats := map[int]bool{}
+		for _, pl := range room.Players {
+			usedSeats[pl.Seat] = true
+		}
+		freeSeat := 0
+		for usedSeats[freeSeat] && freeSeat < maxP {
+			freeSeat++
+		}
 		room.Players = append(room.Players, ScenePlayer{
 			ID:       pID,
 			Name:     pName,
 			Rating:   rating,
-			Seat:     len(room.Players),
+			Seat:     freeSeat,
 			SocketID: client.id,
 		})
-	} else {
-		if existingIdx >= 0 {
-			room.Players[existingIdx].SocketID = client.id
+		if len(room.Players) >= maxP && room.Status == "waiting" {
+			room.Status = "playing"
 		}
-		room.Spectators++
+	} else {
+		room.Players[existingIdx].SocketID = client.id
+		room.Players[existingIdx].IsDisconnected = false
 	}
+
 	safeRoom := buildSanitizedRoomMap(room, -1)
 	safeList := h.buildSanitizedRoomsListLocked()
 	h.roomMu.Unlock()
 
+	_ = client.WriteJSON(map[string]interface{}{
+		"type":  "room_join_ack",
+		"room":  safeRoom,
+		"rooms": safeList,
+	})
 	h.BroadcastJSON(map[string]interface{}{
 		"type":  "room_updated",
 		"room":  safeRoom,

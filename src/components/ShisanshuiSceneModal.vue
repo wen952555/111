@@ -164,6 +164,7 @@ interface SceneItem {
 const props = defineProps<{
   initialScene?: ShisanshuiSceneMode;
   sceneCounts?: Record<string, number>;
+  sceneWaitingStats?: Record<string, any>;
 }>();
 
 const emit = defineEmits<{
@@ -172,6 +173,18 @@ const emit = defineEmits<{
 }>();
 
 const selectedScene = ref<ShisanshuiSceneMode>(props.initialScene || 'four-realtime');
+
+function isSceneBlocked(s: SceneItem): boolean {
+  const st = props.sceneWaitingStats?.[s.id];
+  const count = props.sceneCounts?.[s.id] || 0;
+  if (s.isEight) {
+    if (count >= 8 || (st && st.isJoinable === false)) return true;
+  } else {
+    if (st && (st.isInGame || st.isJoinable === false || count >= 4)) return true;
+    if (count >= 4) return true;
+  }
+  return false;
+}
 
 const SCENES: SceneItem[] = [
   {
@@ -213,16 +226,16 @@ const SCENES: SceneItem[] = [
 ];
 
 function confirmAndEnter(mode: ShisanshuiSceneMode) {
+  const target = SCENES.find(s => s.id === mode);
+  if (target && isSceneBlocked(target)) return;
   selectedScene.value = mode;
   emit('select', mode);
 }
 
 function formatSceneSeatDisplay(count: number, maxP: number = 4): string {
-  if (count <= 0) return `0 / ${maxP} 等候中`;
-  if (count < maxP) return `${count} / ${maxP} 等候中`;
-  if (count === maxP) return `${maxP} / ${maxP} 满桌竞技`;
-  const waitingInTable = ((count - 1) % maxP) + 1;
-  const tableNo = Math.floor((count - 1) / maxP) + 1;
-  return `${count}人在场 (第${tableNo}桌 ${waitingInTable}/${maxP})`;
+  const clamped = Math.min(maxP, Math.max(0, count));
+  if (clamped <= 0) return `0 / ${maxP} 等候中`;
+  if (clamped < maxP) return `${clamped} / ${maxP} 等候中`;
+  return `${maxP} / ${maxP} 满桌竞技`;
 }
 </script>

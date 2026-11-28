@@ -173,6 +173,7 @@ interface SceneItem {
 const props = defineProps<{
   initialScene?: YansanSceneMode;
   sceneCounts?: Record<string, number>;
+  sceneWaitingStats?: Record<string, any>;
 }>();
 
 const emit = defineEmits<{
@@ -181,6 +182,14 @@ const emit = defineEmits<{
 }>();
 
 const selectedScene = ref<YansanSceneMode>(props.initialScene || 'yansan-5-10');
+
+function isSceneBlocked(mode: YansanSceneMode): boolean {
+  const st = props.sceneWaitingStats?.[mode];
+  const count = props.sceneCounts?.[mode] || 0;
+  if (st && (st.isInGame || st.isJoinable === false || count >= 4)) return true;
+  if (count >= 4) return true;
+  return false;
+}
 
 const SCENES: SceneItem[] = [
   {
@@ -216,15 +225,14 @@ const SCENES: SceneItem[] = [
 ];
 
 function confirmAndEnter(mode: YansanSceneMode) {
+  if (isSceneBlocked(mode)) return;
   emit('select', mode);
 }
 
 function formatSceneSeatDisplay(count: number, maxP: number = 4): string {
-  if (count <= 0) return `0 / ${maxP} 等候中`;
-  if (count < maxP) return `${count} / ${maxP} 等候中`;
-  if (count === maxP) return `${maxP} / ${maxP} 满桌竞技`;
-  const waitingInTable = ((count - 1) % maxP) + 1;
-  const tableNo = Math.floor((count - 1) / maxP) + 1;
-  return `${count}人在场 (第${tableNo}桌 ${waitingInTable}/${maxP})`;
+  const clamped = Math.min(maxP, Math.max(0, count));
+  if (clamped <= 0) return `0 / ${maxP} 等候中`;
+  if (clamped < maxP) return `${clamped} / ${maxP} 等候中`;
+  return `${maxP} / ${maxP} 满桌竞技`;
 }
 </script>

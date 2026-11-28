@@ -297,10 +297,13 @@ type SceneWaitingPlayerSummary struct {
 type SceneWaitingStat struct {
 	GameType          string                      `json:"gameType"`
 	SceneMode         string                      `json:"sceneMode"`
+	MaxPlayers        int                         `json:"maxPlayers"`
 	WaitingCount      int                         `json:"waitingCount"`
 	PlayingCount      int                         `json:"playingCount"`
 	TotalInScene      int                         `json:"totalInScene"`
 	ActiveTablesCount int                         `json:"activeTablesCount"`
+	IsJoinable        bool                        `json:"isJoinable"`
+	IsInGame          bool                        `json:"isInGame"`
 	WaitingPlayers    []SceneWaitingPlayerSummary `json:"waitingPlayers"`
 }
 

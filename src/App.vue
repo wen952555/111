@@ -7,6 +7,20 @@
     <!-- 3D Hardware-Accelerated Special Effects & Particle Engine -->
     <Game3DEffects ref="fxRef" />
 
+    <!-- Top-level Global Toast Speech Bubble -->
+    <Transition name="fade">
+      <div
+        v-if="activeSpeechBubble"
+        class="fixed top-3 left-1/2 -translate-x-1/2 z-[120] pointer-events-none flex flex-col items-center animate-bounce-once"
+      >
+        <div class="px-4 py-1.5 rounded-2xl bg-gradient-to-r from-[#2A180E]/95 via-[#3D2314]/95 to-[#2A180E]/95 border border-amber-500/60 shadow-[0_8px_25px_rgba(0,0,0,0.9)] flex items-center gap-2 text-xs font-serif text-amber-200">
+          <span class="text-sm">🏮</span>
+          <span class="tracking-wider">{{ activeSpeechBubble }}</span>
+          <span class="text-xs text-amber-400">🔊</span>
+        </div>
+      </div>
+    </Transition>
+
     <!-- ======================================================== -->
     <!-- TOP NAVIGATION BAR (LOBBY MODE)                          -->
     <!-- ======================================================== -->
@@ -434,18 +448,7 @@
             <span class="text-[10px] text-amber-400/90 animate-pulse">🔊</span>
           </div>
         </div>
-        <transition name="fade">
-          <div
-            v-if="activeSpeechBubble"
-            class="absolute top-12 z-40 pointer-events-none flex flex-col items-center animate-bounce-once"
-          >
-            <div class="px-4 py-1.5 rounded-2xl bg-gradient-to-r from-[#2A180E]/95 via-[#3D2314]/95 to-[#2A180E]/95 border border-amber-500/60 shadow-[0_8px_25px_rgba(0,0,0,0.9)] flex items-center gap-2 text-xs font-serif text-amber-200">
-              <span class="text-sm">🏮</span>
-              <span class="tracking-wider">{{ activeSpeechBubble }}</span>
-              <span class="text-xs text-amber-400">🔊</span>
-            </div>
-          </div>
-        </transition>
+
 
         <!-- Central Panoramic Game Table Frame (全屏伸展自适应，无多余外框挤压) -->
         <div class="w-full h-full flex flex-col items-center justify-center relative transition-all min-h-0">
@@ -690,6 +693,7 @@
       v-else-if="currentView === 'mahjong-scenes'"
       :initial-scene="activeMahjongScene"
       :scene-counts="sceneCounts"
+      :scene-waiting-stats="sceneWaitingStats"
       @select="onSelectMahjongScene"
       @close="returnToLobby"
     />
@@ -701,6 +705,7 @@
       v-else-if="currentView === 'shisanshui-scenes'"
       :initial-scene="activeShisanshuiScene"
       :scene-counts="sceneCounts"
+      :scene-waiting-stats="sceneWaitingStats"
       @select="onSelectShisanshuiScene"
       @close="returnToLobby"
     />
@@ -712,6 +717,7 @@
       v-else-if="currentView === 'yansan-scenes'"
       :initial-scene="activeYansanScene"
       :scene-counts="sceneCounts"
+      :scene-waiting-stats="sceneWaitingStats"
       @select="onSelectYansanScene"
       @close="returnToLobby"
     />
@@ -2534,18 +2540,24 @@ function connectWs(forceReconnect = false) {
         }
       } else if (msg.type === 'scene_join_rejected') {
         activeRoomId.value = '';
-        if (activeGameType.value) {
-          promptInsufficientCoins(activeGameType.value, activeSceneMode.value, msg.requiredCoins || 100);
+        activeGameType.value = '';
+        activeSceneMode.value = '';
+        hasSelectedScene.value = false;
+        currentWaitingRoomPlayers.value = [];
+        if (msg.reason === 'insufficient_coins') {
+          promptInsufficientCoins(activeGameType.value || 'mahjong', activeSceneMode.value, msg.requiredCoins || 100);
+        } else {
+          triggerSpeechBubble(`⚠️ ${msg.error || '加入房间已被拒绝（可能已满员或对局中）'}`);
         }
-        returnToLobby();
+        currentView.value = 'chatroom';
       } else if (msg.type === 'room_join_rejected') {
         const failedRoom = rooms.value.find((rm) => rm.id === msg.roomId);
-        returnToLobby();
-        if (failedRoom) {
+        if (msg.reason === 'invalid_passcode' && failedRoom) {
           pendingPasscodeRoom.value = failedRoom;
           joinPasscodeInput.value = '';
           joinPasscodeError.value = msg.error || '私密房间口令不正确';
         } else {
+          returnToLobby();
           triggerSpeechBubble(`⚠️ ${msg.error || '加入房间失败'}`);
         }
       } else if (msg.type === 'room_updated') {
