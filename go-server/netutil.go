@@ -138,6 +138,24 @@ func queryDoHIPv4(ctx context.Context, endpoint, host string) []string {
 	return ips
 }
 
+func isValidPublicIPv4(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	if v4.IsLoopback() || v4.IsPrivate() || v4.IsLinkLocalUnicast() || v4.IsLinkLocalMulticast() || v4.IsMulticast() || v4.IsUnspecified() {
+		return false
+	}
+	// Reject CGNAT 100.64.0.0/10
+	if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+		return false
+	}
+	return true
+}
+
 func resolveIPv4Resilient(ctx context.Context, host string) []string {
 	cleanHost := strings.TrimSpace(host)
 	if cleanHost == "" {
@@ -159,22 +177,31 @@ func resolveIPv4Resilient(ctx context.Context, host string) []string {
 	}
 	dnsCacheMu.RUnlock()
 
+	isTelegramHost := strings.HasSuffix(strings.ToLower(cleanHost), "telegram.org")
 	subCtx, cancel := context.WithTimeout(ctx, 4500*time.Millisecond)
 	defer cancel()
 
-	resCh := make(chan []string, 8)
-	emit := func(list []string) {
+	type dnsResult struct {
+		ips     []string
+		trusted bool
+	}
+	resCh := make(chan dnsResult, 12)
+	emit := func(list []string, trusted bool) {
 		var clean []string
 		seen := map[string]bool{}
 		for _, s := range list {
-			if ip := net.ParseIP(s).To4(); ip != nil && !seen[ip.String()] {
-				seen[ip.String()] = true
-				clean = append(clean, ip.String())
+			ip := net.ParseIP(strings.TrimSpace(s))
+			if isValidPublicIPv4(ip) {
+				v4 := ip.To4().String()
+				if !seen[v4] {
+					seen[v4] = true
+					clean = append(clean, v4)
+				}
 			}
 		}
 		if len(clean) > 0 {
 			select {
-			case resCh <- clean:
+			case resCh <- dnsResult{ips: clean, trusted: trusted}:
 			default:
 			}
 		}
@@ -194,11 +221,15 @@ func resolveIPv4Resilient(ctx context.Context, host string) []string {
 		for _, ip := range ips {
 			strs = append(strs, ip.String())
 		}
-		emit(strs)
+		emit(strs, !isTelegramHost)
 	}()
 
-	// 2. Termux resolv.conf + public UDP DNS (works around Android missing /etc/resolv.conf when CGO_ENABLED=0)
-	for _, ns := range collectTermuxDNSServers() {
+	// 2. Termux resolv.conf + public UDP DNS (skip domestic DNS for telegram.org to avoid DNS poisoning)
+	dnsServers := collectTermuxDNSServers()
+	if isTelegramHost {
+		dnsServers = []string{"1.1.1.1:53", "8.8.8.8:53"}
+	}
+	for _, ns := range dnsServers {
 		nsAddr := ns
 		wg.Add(1)
 		go func() {
@@ -218,17 +249,21 @@ func resolveIPv4Resilient(ctx context.Context, host string) []string {
 			for _, ip := range ips {
 				strs = append(strs, ip.String())
 			}
-			emit(strs)
+			emit(strs, !isTelegramHost)
 		}()
 	}
 
-	// 3. DoH over literal IP (bypasses carriers blocking UDP port 53)
-	for _, ep := range []string{"https://223.5.5.5/resolve", "https://1.1.1.1/dns-query"} {
+	// 3. DoH over literal IP (encrypted TLS bypasses UDP port 53 poisoning)
+	dohEndpoints := []string{"https://223.5.5.5/resolve", "https://1.1.1.1/dns-query"}
+	if isTelegramHost {
+		dohEndpoints = []string{"https://1.1.1.1/dns-query"}
+	}
+	for _, ep := range dohEndpoints {
 		dohEP := ep
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			emit(queryDoHIPv4(subCtx, dohEP, cleanHost))
+			emit(queryDoHIPv4(subCtx, dohEP, cleanHost), true)
 		}()
 	}
 
@@ -238,31 +273,73 @@ func resolveIPv4Resilient(ctx context.Context, host string) []string {
 		close(doneCh)
 	}()
 
-	select {
-	case ips := <-resCh:
-		cancel()
-		dnsCacheMu.Lock()
-		dnsCache[cleanHost] = dnsCacheEntry{
-			ips:       ips,
-			expiresAt: time.Now().Add(5 * time.Minute),
-		}
-		dnsCacheMu.Unlock()
-		return ips
-	case <-doneCh:
+	var fallbackIPs []string
+	var graceTimer <-chan time.Time
+	for {
 		select {
-		case ips := <-resCh:
-			dnsCacheMu.Lock()
-			dnsCache[cleanHost] = dnsCacheEntry{
-				ips:       ips,
-				expiresAt: time.Now().Add(5 * time.Minute),
+		case res := <-resCh:
+			if res.trusted {
+				cancel()
+				dnsCacheMu.Lock()
+				dnsCache[cleanHost] = dnsCacheEntry{
+					ips:       res.ips,
+					expiresAt: time.Now().Add(5 * time.Minute),
+				}
+				dnsCacheMu.Unlock()
+				return res.ips
 			}
-			dnsCacheMu.Unlock()
-			return ips
-		default:
+			if len(fallbackIPs) == 0 {
+				fallbackIPs = res.ips
+				if graceTimer == nil {
+					graceTimer = time.After(600 * time.Millisecond)
+				}
+			}
+		case <-graceTimer:
+			if len(fallbackIPs) > 0 {
+				cancel()
+				dnsCacheMu.Lock()
+				dnsCache[cleanHost] = dnsCacheEntry{
+					ips:       fallbackIPs,
+					expiresAt: time.Now().Add(5 * time.Minute),
+				}
+				dnsCacheMu.Unlock()
+				return fallbackIPs
+			}
+		case <-doneCh:
+			for {
+				select {
+				case res := <-resCh:
+					if res.trusted {
+						dnsCacheMu.Lock()
+						dnsCache[cleanHost] = dnsCacheEntry{
+							ips:       res.ips,
+							expiresAt: time.Now().Add(5 * time.Minute),
+						}
+						dnsCacheMu.Unlock()
+						return res.ips
+					}
+					if len(fallbackIPs) == 0 {
+						fallbackIPs = res.ips
+					}
+				default:
+					if len(fallbackIPs) > 0 {
+						dnsCacheMu.Lock()
+						dnsCache[cleanHost] = dnsCacheEntry{
+							ips:       fallbackIPs,
+							expiresAt: time.Now().Add(5 * time.Minute),
+						}
+						dnsCacheMu.Unlock()
+						return fallbackIPs
+					}
+					return nil
+				}
+			}
+		case <-subCtx.Done():
+			if len(fallbackIPs) > 0 {
+				return fallbackIPs
+			}
 			return nil
 		}
-	case <-subCtx.Done():
-		return nil
 	}
 }
 

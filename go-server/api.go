@@ -2441,9 +2441,9 @@ func setupRoutes(h *Hub, tm *TelegramManager) http.Handler {
 	// 10. Static Files & Embedded SPA Fallback (./dist -> ../dist -> embed)
 	// =========================================================================
 	var rootFS fs.FS
-	if info, err := os.Stat("dist"); err == nil && info.IsDir() {
+	if info, err := os.Stat(filepath.Join("dist", "index.html")); err == nil && !info.IsDir() {
 		rootFS = os.DirFS("dist")
-	} else if info, err := os.Stat("../dist"); err == nil && info.IsDir() {
+	} else if info, err := os.Stat(filepath.Join("..", "dist", "index.html")); err == nil && !info.IsDir() {
 		rootFS = os.DirFS("../dist")
 	} else {
 		if sub, err := fs.Sub(embeddedDistFS, "dist"); err == nil {

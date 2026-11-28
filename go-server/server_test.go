@@ -316,3 +316,96 @@ func TestBookingShanghaiTimezone(t *testing.T) {
 	_ = cutoffMs
 }
 
+func TestTelegramWebhookDirectMultipartTxtFallback(t *testing.T) {
+	_ = withTempWorkspace(t)
+	if err := os.MkdirAll("data", 0755); err != nil {
+		t.Fatalf("mkdir data: %v", err)
+	}
+
+	// Failing mock Telegram API server (simulates blocked/failing outbound sendDocument on Termux)
+	failingTG := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte(`{"ok":false,"description":"upstream unavailable"}`))
+	}))
+	defer failingTG.Close()
+
+	if err := os.WriteFile(".env", []byte(fmt.Sprintf("TELEGRAM_BOT_TOKEN=\"123456:ABC-DEF1234abcd\"\nTELEGRAM_API_BASE=\"%s\"\nADMIN_USERNAMES=\"adminboss\"\n", failingTG.URL)), 0600); err != nil {
+		t.Fatalf("write env: %v", err)
+	}
+
+	sm := newStorageManager()
+	_ = sm.WithDBWrite(func(db *DatabaseSchema) bool {
+		db.Profiles["u-1"] = &UserProfile{
+			ID:       "u-1",
+			Name:     "888",
+			Phone:    "13812345678",
+			Coins:    5105,
+			Level:    3,
+			Password: "hashed_password",
+		}
+		return true
+	})
+
+	bm := newBookingManager(sm)
+	hub := newHub(sm, bm)
+	tm := newTelegramManager()
+	handler := setupRoutes(hub, tm)
+
+	// 1. Outbound failure MUST return false (never falsely report attachment delivery)
+	var exp exportedPointsTxt
+	sm.WithDBRead(func(db *DatabaseSchema) {
+		exp = exportPlayersPointsTxt(db)
+	})
+	ok, errMsg := tm.notifyPointsTxtWithExportDetailed(sm, "test failure", exp, "123456789", 2*time.Second)
+	if ok || errMsg == "" {
+		t.Fatalf("expected notifyPointsTxtWithExportDetailed to return false when sendDocument fails, got ok=%v err=%q", ok, errMsg)
+	}
+
+	// 2. Webhook /exporttxt MUST respond directly with multipart/form-data sendDocument + TXT attachment
+	whBody := strings.NewReader(`{"update_id":9001,"message":{"message_id":1,"from":{"id":123456789,"username":"adminboss"},"chat":{"id":123456789,"type":"private"},"text":"📄 玩家积分TXT榜单"}}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/telegram/webhook", whBody)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK from webhook, got %d: %s", rec.Code, rec.Body.String())
+	}
+	ct := rec.Header().Get("Content-Type")
+	if !strings.HasPrefix(ct, "multipart/form-data") {
+		t.Fatalf("expected multipart/form-data webhook response when outbound sendDocument fails, got %q body=%s", ct, rec.Body.String())
+	}
+
+	// Parse the multipart webhook response just like Telegram's server does
+	parseReq := &http.Request{
+		Method: http.MethodPost,
+		Header: http.Header{"Content-Type": []string{ct}},
+		Body:   rec.Result().Body,
+	}
+	if err := parseReq.ParseMultipartForm(4 << 20); err != nil {
+		t.Fatalf("ParseMultipartForm on webhook response: %v", err)
+	}
+	if got := parseReq.FormValue("method"); got != "sendDocument" {
+		t.Fatalf("expected method=sendDocument, got %q", got)
+	}
+	if got := parseReq.FormValue("chat_id"); got != "123456789" {
+		t.Fatalf("expected chat_id=123456789, got %q", got)
+	}
+	if got := parseReq.FormValue("caption"); !strings.Contains(got, "13812345678") {
+		t.Fatalf("expected caption to contain leaderboard entry, got %q", got)
+	}
+	file, fh, err := parseReq.FormFile("document")
+	if err != nil {
+		t.Fatalf("expected document file part in webhook multipart response: %v", err)
+	}
+	defer file.Close()
+	if !strings.HasSuffix(fh.Filename, ".txt") {
+		t.Fatalf("expected .txt filename, got %q", fh.Filename)
+	}
+	rawTxt := make([]byte, 4096)
+	n, _ := file.Read(rawTxt)
+	if !strings.Contains(string(rawTxt[:n]), "13812345678") || !strings.Contains(string(rawTxt[:n]), "5,105") {
+		t.Fatalf("unexpected TXT attachment content: %q", string(rawTxt[:n]))
+	}
+}
+

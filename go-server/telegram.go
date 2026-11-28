@@ -607,20 +607,6 @@ func (tm *TelegramManager) notifyPointsTxtWithExportDetailed(sm *StorageManager,
 			formatShanghaiTime(0), exp.PlayerCount, reason), 1000)
 		ok, _, errMsg = sendDoc(plainCaption, "")
 	}
-	if !ok {
-		fallbackText := fmt.Sprintf("📄 【全服玩家积分 TXT 榜单 (文本备份推送)】\n• 备份时刻: %s\n• 注册玩家总数: %d 人\n• 全服筹码总额: %d 分\n• 变动原因: %s\n\n%s",
-			formatShanghaiTime(0), exp.PlayerCount, exp.TotalCoins, reason, exp.TxtContent)
-		if len([]rune(fallbackText)) > 4000 {
-			fallbackText = truncateRunes(fallbackText, 3950) + "\n\n(内容过长已截断，完整数据请通过管理端导出下载)"
-		}
-		// sendTelegramReply(sm, chatID, reply, replyMarkup)
-		tm.sendTelegramReply(sm, chatID, fallbackText, nil)
-		tm.mu.Lock()
-		tm.status.LastError = nil
-		tm.mu.Unlock()
-		log.Printf("[Telegram] sendDocument 失败但文本降级推送成功 (chat=%s)", chatID)
-		return true, ""
-	}
 	if ok {
 		tm.mu.Lock()
 		tm.status.LastError = nil
@@ -651,7 +637,19 @@ func (tm *TelegramManager) notifyPointsTxtToTelegram(sm *StorageManager, reason 
 	} else {
 		exp = exportPlayersPointsTxt(db)
 	}
-	return tm.notifyPointsTxtWithExport(sm, reason, exp, targetChatID, 25*time.Second)
+	if tm.notifyPointsTxtWithExport(sm, reason, exp, targetChatID, 25*time.Second) {
+		return true
+	}
+	chatID := strings.TrimSpace(targetChatID)
+	if chatID == "" {
+		chatID = tm.getStoredAdminChatID(sm)
+	}
+	if chatID != "" {
+		fallbackText := truncateRunes(fmt.Sprintf("%s\n\n📌 变动原因: %s\n⚠️ TXT 附件推送受限，已降级为文本榜单备份。",
+			stripMarkdownSymbols(exp.LeaderboardMarkdown), reason), 3950)
+		return tm.sendTelegramReply(sm, chatID, fallbackText, nil)
+	}
+	return false
 }
 
 func (tm *TelegramManager) triggerDebouncedTxtBackup(sm *StorageManager, reason string, targetChatID string) {
@@ -685,7 +683,17 @@ func (tm *TelegramManager) triggerDebouncedTxtBackup(sm *StorageManager, reason 
 			exp = exportPlayersPointsTxt(d)
 			return changed
 		})
-		tm.notifyPointsTxtWithExport(sm, combined, exp, chatTarget, 25*time.Second)
+		if !tm.notifyPointsTxtWithExport(sm, combined, exp, chatTarget, 25*time.Second) {
+			cid := strings.TrimSpace(chatTarget)
+			if cid == "" {
+				cid = tm.getStoredAdminChatID(sm)
+			}
+			if cid != "" {
+				fallbackText := truncateRunes(fmt.Sprintf("%s\n\n📌 变动原因: %s\n⚠️ TXT 附件推送受限，已降级为文本榜单备份。",
+					stripMarkdownSymbols(exp.LeaderboardMarkdown), combined), 3950)
+				tm.sendTelegramReply(sm, cid, fallbackText, nil)
+			}
+		}
 	})
 	tm.mu.Unlock()
 }
@@ -984,13 +992,27 @@ func extractString(m map[string]interface{}, key string) string {
 }
 
 type telegramExecResult struct {
-	OK          bool        `json:"ok"`
-	Success     bool        `json:"success"`
-	Reply       string      `json:"reply"`
-	Command     string      `json:"command"`
-	ReplyMarkup interface{} `json:"replyMarkup"`
-	ChatID      string      `json:"chatId,omitempty"`
-	Timestamp   string      `json:"timestamp"`
+	OK             bool               `json:"ok"`
+	Success        bool               `json:"success"`
+	Reply          string             `json:"reply"`
+	Command        string             `json:"command"`
+	ReplyMarkup    interface{}        `json:"replyMarkup"`
+	ChatID         string             `json:"chatId,omitempty"`
+	Timestamp      string             `json:"timestamp"`
+	DocumentExport *exportedPointsTxt `json:"-"`
+}
+
+func buildWebhookTxtCaption(exp exportedPointsTxt) string {
+	plain := strings.TrimSpace(stripMarkdownSymbols(exp.LeaderboardMarkdown))
+	note := "\n\n💾 随附完整 TXT 备份文档，可用于 Termux 硬件故障全量还原！"
+	maxBody := 1000 - len([]rune(note))
+	if maxBody < 200 {
+		maxBody = 200
+	}
+	if len([]rune(plain)) > maxBody {
+		plain = truncateRunes(plain, maxBody-20) + "\n(更多玩家详见 TXT 附件)"
+	}
+	return plain + note
 }
 
 func (tm *TelegramManager) executeTelegramUpdate(h *Hub, body map[string]interface{}, isWebhook bool) telegramExecResult {
@@ -1274,6 +1296,7 @@ func (tm *TelegramManager) executeTelegramUpdate(h *Hub, body map[string]interfa
 	reply := ""
 	success := true
 	var customInlineMarkup interface{}
+	var docExport *exportedPointsTxt
 
 	setPend := func(action, phone string) {
 		tm.mu.Lock()
@@ -1311,11 +1334,20 @@ func (tm *TelegramManager) executeTelegramUpdate(h *Hub, body map[string]interfa
 		docSent := false
 		docErr := ""
 		if chatID != "" && hasToken {
-			docSent, docErr = tm.notifyPointsTxtWithExportDetailed(h.storage, "管理员手动导出玩家积分TXT榜单", exp, chatID, 12*time.Second)
+			outboundTimeout := 12 * time.Second
+			if isWebhook {
+				// Keep webhook outbound attempt short so we can fall back to direct webhook multipart response well before timeout
+				outboundTimeout = 6 * time.Second
+			}
+			docSent, docErr = tm.notifyPointsTxtWithExportDetailed(h.storage, "管理员手动导出玩家积分TXT榜单", exp, chatID, outboundTimeout)
 		}
 		footer := "\n\n⚠️ _上方已完整展示玩家积分榜单；TXT 文件附件推送受阻，可通过管理端导出下载。_"
 		if docSent {
 			footer = "\n\n📄 *已同步将完整 TXT 榜单文件附件推送到当前 Telegram 会话中！*\n（可随时用于 Termux 硬件故障报废时的全量还原）"
+		} else if isWebhook && chatID != "" {
+			expCopy := exp
+			docExport = &expCopy
+			footer = "\n\n📄 *已通过 Webhook 直传附件将完整 TXT 榜单文档随本消息送达！*"
 		} else if chatID == "" || !hasToken {
 			footer = "\n\n💡 _当前未配置主动推送文件通道，上方已完整展示玩家积分榜单。_"
 		} else {
@@ -2097,50 +2129,66 @@ func (tm *TelegramManager) executeTelegramUpdate(h *Hub, body map[string]interfa
 	}
 
 	return telegramExecResult{
-		OK:          true,
-		Success:     success,
-		Reply:       reply,
-		Command:     rawText,
-		ReplyMarkup: effectiveMarkup,
-		ChatID:      chatID,
-		Timestamp:   time.Now().In(shanghaiZone).Format("15:04"),
+		OK:             true,
+		Success:        success,
+		Reply:          reply,
+		Command:        rawText,
+		ReplyMarkup:    effectiveMarkup,
+		ChatID:         chatID,
+		Timestamp:      time.Now().In(shanghaiZone).Format("15:04"),
+		DocumentExport: docExport,
 	}
 }
 
-func (tm *TelegramManager) sendTelegramReply(sm *StorageManager, chatID, reply string, replyMarkup interface{}) {
+func (tm *TelegramManager) sendTelegramReply(sm *StorageManager, chatID, reply string, replyMarkup interface{}) bool {
 	botToken := getTelegramBotToken(sm)
 	if botToken == "" || chatID == "" {
-		return
+		return false
 	}
 	apiBase := getTelegramAPIBase(sm)
-	safeText := sanitizeTelegramMarkdown(reply)
-	bodyBytes, _ := json.Marshal(map[string]interface{}{
-		"chat_id":      chatID,
-		"text":         safeText,
-		"parse_mode":   "Markdown",
-		"reply_markup": replyMarkup,
-	})
+	safeText := sanitizeTelegramMarkdown(truncateRunes(reply, 4000))
+	payloadMap := map[string]interface{}{
+		"chat_id":    chatID,
+		"text":       safeText,
+		"parse_mode": "Markdown",
+	}
+	if replyMarkup != nil {
+		payloadMap["reply_markup"] = replyMarkup
+	}
+	bodyBytes, _ := json.Marshal(payloadMap)
 	client := tm.newHTTPClient(sm, 12*time.Second)
 	resp, err := client.Post(apiBase+"/bot"+botToken+"/sendMessage", "application/json", bytes.NewReader(bodyBytes))
-	if err == nil {
-		var out map[string]interface{}
-		_ = json.NewDecoder(resp.Body).Decode(&out)
-		_ = resp.Body.Close()
-		if ok, _ := out["ok"].(bool); ok {
-			return
+	if err != nil {
+		log.Printf("[Telegram] sendMessage 失败 (chat=%s): %s", chatID, redactBotToken(err.Error(), botToken))
+		return false
+	}
+	var out map[string]interface{}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	_ = resp.Body.Close()
+	if ok, _ := out["ok"].(bool); ok {
+		return true
+	}
+	desc := fmt.Sprintf("%v", out["description"])
+	if strings.Contains(desc, "entity") || strings.Contains(desc, "parse") {
+		plainMap := map[string]interface{}{
+			"chat_id": chatID,
+			"text":    truncateRunes(stripMarkdownSymbols(reply), 4000),
 		}
-		desc := fmt.Sprintf("%v", out["description"])
-		if strings.Contains(desc, "entity") || strings.Contains(desc, "parse") {
-			plainBytes, _ := json.Marshal(map[string]interface{}{
-				"chat_id":      chatID,
-				"text":         stripMarkdownSymbols(reply),
-				"reply_markup": replyMarkup,
-			})
-			if r2, e2 := client.Post(apiBase+"/bot"+botToken+"/sendMessage", "application/json", bytes.NewReader(plainBytes)); e2 == nil {
-				_ = r2.Body.Close()
+		if replyMarkup != nil {
+			plainMap["reply_markup"] = replyMarkup
+		}
+		plainBytes, _ := json.Marshal(plainMap)
+		if r2, e2 := client.Post(apiBase+"/bot"+botToken+"/sendMessage", "application/json", bytes.NewReader(plainBytes)); e2 == nil {
+			var out2 map[string]interface{}
+			_ = json.NewDecoder(r2.Body).Decode(&out2)
+			_ = r2.Body.Close()
+			if ok2, _ := out2["ok"].(bool); ok2 {
+				return true
 			}
 		}
 	}
+	log.Printf("[Telegram] sendMessage 非 OK 响应 (chat=%s): %s", chatID, redactBotToken(desc, botToken))
+	return false
 }
 
 func (tm *TelegramManager) syncTelegramBotCommands(sm *StorageManager, customToken, customAPIBase string) (bool, string) {
@@ -2467,16 +2515,45 @@ func registerTelegramRoutes(mux *http.ServeMux, h *Hub, tm *TelegramManager) {
 			if targetChatID == "" {
 				targetChatID = res.ChatID
 			}
+			if targetChatID != "" && res.DocumentExport != nil {
+				var bodyBuf bytes.Buffer
+				mw := multipart.NewWriter(&bodyBuf)
+				_ = mw.WriteField("method", "sendDocument")
+				_ = mw.WriteField("chat_id", targetChatID)
+				_ = mw.WriteField("caption", buildWebhookTxtCaption(*res.DocumentExport))
+				if res.ReplyMarkup != nil {
+					if rmBytes, mErr := json.Marshal(res.ReplyMarkup); mErr == nil {
+						_ = mw.WriteField("reply_markup", string(rmBytes))
+					}
+				}
+				hdr := make(textproto.MIMEHeader)
+				hdr.Set("Content-Disposition", fmt.Sprintf(`form-data; name="document"; filename="%s"`, res.DocumentExport.SafeFileName))
+				hdr.Set("Content-Type", "text/plain; charset=utf-8")
+				if part, pErr := mw.CreatePart(hdr); pErr == nil {
+					_, _ = part.Write([]byte(res.DocumentExport.TxtContent))
+				}
+				_ = mw.Close()
+
+				rawMultipart := bodyBuf.Bytes()
+				w.Header().Set("Content-Type", mw.FormDataContentType())
+				w.Header().Set("Content-Length", strconv.Itoa(len(rawMultipart)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(rawMultipart)
+				return
+			}
 			if targetChatID != "" && res.Reply != "" {
 				if strings.HasPrefix(res.Command, "/start") || strings.HasPrefix(res.Command, "/help") {
 					go tm.syncTelegramBotCommands(h.storage, "", "")
 				}
-				sendJSON(w, http.StatusOK, map[string]interface{}{
-					"method":       "sendMessage",
-					"chat_id":      targetChatID,
-					"text":         stripMarkdownSymbols(res.Reply),
-					"reply_markup": res.ReplyMarkup,
-				})
+				whPayload := map[string]interface{}{
+					"method":  "sendMessage",
+					"chat_id": targetChatID,
+					"text":    truncateRunes(stripMarkdownSymbols(res.Reply), 4000),
+				}
+				if res.ReplyMarkup != nil {
+					whPayload["reply_markup"] = res.ReplyMarkup
+				}
+				sendJSON(w, http.StatusOK, whPayload)
 				return
 			}
 			sendJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "processed": true})
