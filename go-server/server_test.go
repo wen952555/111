@@ -866,8 +866,8 @@ func TestRoomCapacityAndMidGameJoinProtection(t *testing.T) {
 	}
 	hub.roomMu.Lock()
 	hub.sceneRooms["MJ-1"] = rMahjong
-	stats := hub.getSceneWaitingStats()
 	hub.roomMu.Unlock()
+	stats := hub.getSceneWaitingStats()
 
 	stMJ := stats["standard-6"]
 	if stMJ == nil || !stMJ.IsInGame || stMJ.IsJoinable || stMJ.WaitingCount != 0 {
@@ -891,8 +891,8 @@ func TestRoomCapacityAndMidGameJoinProtection(t *testing.T) {
 	}
 	hub.roomMu.Lock()
 	hub.sceneRooms["SSS-8"] = r8
-	stats8 := hub.getSceneWaitingStats()
 	hub.roomMu.Unlock()
+	stats8 := hub.getSceneWaitingStats()
 
 	st8 := stats8["eight-realtime"]
 	if st8 == nil || !st8.IsJoinable || st8.WaitingCount != 6 {
