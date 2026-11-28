@@ -285,13 +285,16 @@
             <span class="font-bold text-xs sm:text-sm text-amber-200 font-serif-title drop-shadow whitespace-nowrap">
               {{ currentSceneDisplayName || activeModuleInfo?.name }}
             </span>
-            <span
+            <button
               v-if="isPracticeMode"
-              class="text-[9px] px-1.5 py-0.2 rounded bg-amber-500/25 text-amber-200 font-mono border border-amber-500/40"
-              title="当前为单机试玩模式，局内筹码与胜负纯属模拟，不影响真实账户积分"
+              type="button"
+              @click="returnToLobby(true)"
+              class="px-2 py-0.5 rounded-lg bg-gradient-to-r from-red-950/90 via-[#3B0D0B]/90 to-amber-950/90 hover:from-red-900 hover:to-rose-800 border border-red-500/80 text-red-100 text-[10px] sm:text-xs font-serif font-bold flex items-center gap-1 shadow-sm active:scale-95 cursor-pointer transition-all whitespace-nowrap shrink-0 group"
+              title="点击退出单机试玩模式并返回游戏大厅"
             >
-              🎮 单机试玩(模拟)
-            </span>
+              <span class="text-xs filter drop-shadow group-hover:rotate-12 transition-transform">🚪</span>
+              <span class="tracking-wider">退出试玩</span>
+            </button>
           </div>
 
           <!-- Real-Time Voice Broadcast Banner (显示在左上角暂时遮挡游戏场景名称，播放完毕后自动恢复，避免遮挡牌桌牌面) -->
@@ -443,19 +446,6 @@
             </div>
           </div>
         </transition>
-
-        <!-- Floating Exit Practice Mode Plaque (固定在左侧/西席玩家头像框顶部的空闲位置) -->
-        <button
-          v-if="isPracticeMode"
-          type="button"
-          @click="returnToLobby"
-          class="absolute left-3.5 top-12 sm:top-14 z-40 px-3 py-1.5 rounded-2xl bg-gradient-to-r from-red-950/90 via-[#3B0D0B]/90 to-amber-950/90 hover:from-red-900 hover:to-rose-800 border border-red-500/80 text-red-100 text-xs font-serif font-bold flex items-center gap-1.5 shadow-[0_4px_20px_rgba(0,0,0,0.85)] backdrop-blur-md active:scale-95 cursor-pointer transition-all group"
-          title="点击退出单机试玩模式并返回游戏大厅"
-        >
-          <span class="text-sm filter drop-shadow group-hover:rotate-12 transition-transform">🚪</span>
-          <span class="tracking-wider">退出试玩</span>
-          <span class="w-1.5 h-1.5 rounded-full bg-red-400 animate-ping ml-0.5"></span>
-        </button>
 
         <!-- Central Panoramic Game Table Frame (全屏伸展自适应，无多余外框挤压) -->
         <div class="w-full h-full flex flex-col items-center justify-center relative transition-all min-h-0">
